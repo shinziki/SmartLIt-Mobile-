@@ -41,3 +41,6 @@ app-example
 # generated native folders
 /ios
 /android
+
+Add-Content .gitignore "`n# Google Cloud service account credentials"
+Add-Content .gitignore "smartlite-e4a65-firebase-adminsdk-fbsvc-932dd0400d.json"
