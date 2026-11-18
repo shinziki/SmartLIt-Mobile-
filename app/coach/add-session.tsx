@@ -572,7 +572,7 @@ export default function AddSessionScreen() {
             variant="bodySmall"
             style={[styles.footerNote, { color: theme.colors.onSurfaceVariant }]}
           >
-            Athletes' devices will receive push notification · Check-in window ±15 min
+            Athletes&apos; devices will receive push notification · Check-in window ±15 min
           </Text>
         </ScrollView>
         )}

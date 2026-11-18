@@ -1,3 +1,4 @@
+import { getAthleteRealNames, realNameOr } from './athleteNames';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { getSavedCoachEmail } from './coachSession';
 import { findAccountByEmail } from './accountLookup';
@@ -32,8 +33,10 @@ export interface AcceptedAthlete {
   athleteId: number;
   athleteName: string;
   username?: string;
-  status: 'accepted' | 'attended' | 'late';
+  status: 'accepted' | 'attended' | 'late' | 'absent';
   acceptedAt: string;
+  /** The athlete's login (set by the database at check-in), for their profile photo */
+  userId?: string | null;
 }
 
 export interface DbSession {
@@ -162,7 +165,36 @@ export interface SessionProgress {
   boundaryStatus?: BoundaryStatus | null;
   /** Distance (m) from the venue center at that time */
   boundaryMeters?: number | null;
+  /** Wearer verification (see wearerVerification.ts / supabase_wearer_verification.sql) */
+  verifyStatus?: VerifyStatus | null;
+  verifyReason?: string | null;
+  verifyFails?: number;
+  /** When the coach reviewed an unverified session */
+  verifyReviewedAt?: string | null;
+  /**
+   * Coach supervision (supabase_supervision.sql): from the second time the watch comes off,
+   * the coach confirms the athlete is the one wearing it. pending -> approved / rejected.
+   */
+  supervision?: {
+    status: SupervisionStatus;
+    requestedAt: string | null;
+    decidedAt?: string | null;
+  } | null;
+  /** Live details for the coach (supabase_coach_live_monitoring.sql) */
+  live?: {
+    onWrist: boolean | null;
+    heartRate: number | null;
+    watchConnected: boolean | null;
+    paused: boolean | null;
+  };
+  /** When the athlete started (first upload of the session) */
+  startedAt?: string | null;
 }
+
+export type SupervisionStatus = 'pending' | 'approved' | 'rejected';
+
+/** verified / checking / unverified come from the phone; cleared / absent from the coach. */
+export type VerifyStatus = 'verified' | 'checking' | 'unverified' | 'cleared' | 'absent';
 
 export type BoundaryStatus = 'inside' | 'near_edge' | 'outside' | 'stopped';
 
@@ -214,16 +246,48 @@ async function upsertProgress(p: SessionProgress): Promise<{ ok: boolean; offlin
     row.boundary_status = p.boundaryStatus;
     row.boundary_meters = p.boundaryMeters == null ? null : Math.round(p.boundaryMeters);
   }
+  if (p.verifyStatus !== undefined) {
+    row.verify_status = p.verifyStatus;
+    row.verify_reason = p.verifyReason ?? null;
+    row.verify_fails = p.verifyFails ?? 0;
+    if (p.verifyStatus === 'verified') row.verified_at = p.recordedAt;
+  }
+  if (p.supervision) {
+    row.supervision_status = p.supervision.status;
+    row.supervision_requested_at = p.supervision.requestedAt;
+  }
+  if (p.live) {
+    row.live_on_wrist = p.live.onWrist;
+    row.live_heart_rate = p.live.heartRate;
+    row.live_watch_connected = p.live.watchConnected;
+    row.live_paused = p.live.paused;
+  }
   const send = (r: Record<string, unknown>) =>
     withTimeout(
       supabase.from('tbl_session_progress').upsert(r, { onConflict: 'session_id,athlete_id' }) as PromiseLike<any>
     );
   try {
-    let { error } = await send(row);
-    if (error && /boundary_/.test(error.message ?? '')) {
-      // Boundary columns not added yet (re-run supabase_session_progress.sql): send the rest
-      const { boundary_status: _s, boundary_meters: _m, ...rest } = row;
-      ({ error } = await send(rest));
+    // Optional columns from later SQL updates: drop whichever the database doesn't have yet
+    // (verification: supabase_wearer_verification.sql; boundary: supabase_session_progress.sql;
+    // live_*: supabase_coach_live_monitoring.sql)
+    let current = row;
+    let { error } = await send(current);
+    for (let i = 0; i < 4 && error; i++) {
+      const msg = error.message ?? '';
+      if (/supervision_/.test(msg)) {
+        const { supervision_status: _ss, supervision_requested_at: _sr, ...rest } = current;
+        current = rest;
+      } else if (/live_/.test(msg)) {
+        const { live_on_wrist: _w, live_heart_rate: _h, live_watch_connected: _c, live_paused: _p, ...rest } = current;
+        current = rest;
+      } else if (/verif/.test(msg)) {
+        const { verify_status: _v, verify_reason: _r, verify_fails: _f, verified_at: _a, ...rest } = current;
+        current = rest;
+      } else if (/boundary_/.test(msg)) {
+        const { boundary_status: _s, boundary_meters: _m, ...rest } = current;
+        current = rest;
+      } else break;
+      ({ error } = await send(current));
     }
     if (!error) return { ok: true, offline: false };
     if (isMissingTable(error)) {
@@ -257,6 +321,90 @@ export async function recordSessionProgress(p: SessionProgress): Promise<'synced
   await writeList(PENDING_PROGRESS_KEY, [...others, p]);
   setSyncStatus({ pending: await getPendingSyncCount() });
   return 'pending';
+}
+
+/**
+ * The coach's decision on a session the athlete couldn't verify: keep the attendance
+ * ('cleared') or mark the athlete absent. Absent also updates the attendance row.
+ */
+export async function reviewWearerVerification(
+  sessionId: number,
+  athleteId: number,
+  decision: 'cleared' | 'absent'
+): Promise<{ success: boolean; message?: string }> {
+  const { error } = await supabase
+    .from('tbl_session_progress')
+    .update({ verify_status: decision, verify_reviewed_at: new Date().toISOString() })
+    .eq('session_id', sessionId)
+    .eq('athlete_id', athleteId);
+  if (error) return { success: false, message: error.message };
+  if (decision === 'absent') {
+    const { error: attErr } = await supabase
+      .from('tbl_session_attendees')
+      .update({ status: 'absent' })
+      .eq('session_id', sessionId)
+      .eq('athlete_id', athleteId);
+    if (attErr) return { success: false, message: attErr.message };
+  }
+  invalidateSessionsCache();
+  return { success: true };
+}
+
+/**
+ * The coach's answer to a supervision request: the athlete is the one wearing the watch
+ * (approve: their watch counts again) or not (reject: flagged unverified for review).
+ */
+export async function decideSupervision(
+  sessionId: number,
+  athleteId: number,
+  approve: boolean
+): Promise<{ success: boolean; message?: string }> {
+  const patch: Record<string, unknown> = {
+    supervision_status: approve ? 'approved' : 'rejected',
+    supervision_decided_at: new Date().toISOString(),
+  };
+  if (!approve) {
+    patch.verify_status = 'unverified';
+    patch.verify_reason = 'coach_rejected';
+  }
+  const { data, error } = await supabase
+    .from('tbl_session_progress')
+    .update(patch)
+    .eq('session_id', sessionId)
+    .eq('athlete_id', athleteId)
+    .eq('supervision_status', 'pending')
+    .select('session_id');
+  if (error) {
+    if (/supervision_/.test(error.message ?? '')) {
+      return { success: false, message: 'Run supabase_supervision.sql in Supabase first.' };
+    }
+    return { success: false, message: error.message };
+  }
+  if (!data || data.length === 0) {
+    return { success: false, message: 'This request was already answered or the session ended.' };
+  }
+  return { success: true };
+}
+
+/** The coach's answer for this athlete's current supervision request (athlete phone). */
+export async function getSupervisionDecision(
+  sessionId: number,
+  athleteId: number
+): Promise<{ status: SupervisionStatus; requestedAt: string | null } | null> {
+  try {
+    const { data, error } = await withTimeout(
+      supabase
+        .from('tbl_session_progress')
+        .select('supervision_status, supervision_requested_at')
+        .eq('session_id', sessionId)
+        .eq('athlete_id', athleteId)
+        .maybeSingle() as PromiseLike<any>
+    );
+    if (error || !data?.supervision_status) return null;
+    return { status: data.supervision_status, requestedAt: data.supervision_requested_at ?? null };
+  } catch {
+    return null;
+  }
 }
 
 /** Progress rows for the given sessions, keyed "sessionId:athleteId" (coach view). */
@@ -296,6 +444,27 @@ export async function getSessionProgress(
         syncedAt: r.synced_at,
         boundaryStatus: r.boundary_status ?? null,
         boundaryMeters: r.boundary_meters ?? null,
+        verifyStatus: r.verify_status ?? null,
+        verifyReason: r.verify_reason ?? null,
+        verifyFails: r.verify_fails ?? 0,
+        verifyReviewedAt: r.verify_reviewed_at ?? null,
+        supervision: r.supervision_status
+          ? {
+              status: r.supervision_status,
+              requestedAt: r.supervision_requested_at ?? null,
+              decidedAt: r.supervision_decided_at ?? null,
+            }
+          : null,
+        live:
+          r.live_on_wrist === undefined
+            ? undefined
+            : {
+                onWrist: r.live_on_wrist ?? null,
+                heartRate: r.live_heart_rate ?? null,
+                watchConnected: r.live_watch_connected ?? null,
+                paused: r.live_paused ?? null,
+              },
+        startedAt: r.started_at ?? null,
       };
       return [progressKey(p), p];
     })
@@ -397,7 +566,7 @@ export async function getLiveProgressByAthlete(
 }
 
 /** A live session counts as "pending sync" once the phone has been quiet this long. */
-export const PROGRESS_STALE_MS = 3 * 60_000;
+export const PROGRESS_STALE_MS = 2 * 60_000;
 
 export type AthleteSyncState = 'live' | 'pending' | 'synced';
 
@@ -870,6 +1039,8 @@ async function fetchSessions(): Promise<DbSession[]> {
           .in('session_id', sessionIds) as PromiseLike<any>
       );
 
+      // Coaches get the real names (attendee rows only keep masked ones)
+      const realNames = await getAthleteRealNames();
       const attendeesBySession: Record<string | number, AcceptedAthlete[]> = {};
       (attendeeRows || []).forEach((row: any) => {
         if (!attendeesBySession[row.session_id]) {
@@ -877,10 +1048,11 @@ async function fetchSessions(): Promise<DbSession[]> {
         }
         attendeesBySession[row.session_id].push({
           athleteId: Number(row.athlete_id),
-          athleteName: row.athlete_name,
+          athleteName: realNameOr(realNames, row.athlete_id, row.athlete_name),
           username: row.username,
           status: row.status || 'accepted',
           acceptedAt: row.accepted_at,
+          userId: row.user_id ?? null,
         });
       });
 

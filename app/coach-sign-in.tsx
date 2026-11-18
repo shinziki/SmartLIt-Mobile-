@@ -22,6 +22,7 @@ import {
   useTheme,
 } from 'react-native-paper';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { coachEntryRoute } from '@/lib/privacyConsent';
 
 export default function CoachSignInScreen() {
   const theme = useTheme();
@@ -104,8 +105,8 @@ export default function CoachSignInScreen() {
       await saveCoachLogin(loginEmail ?? coachData.email_hash ?? coachData.email);
       await saveSignedInRole('coach');
 
-      // Success → navigate to coach dashboard
-      router.replace('/coach/home' as any);
+      // Success → the privacy notice (until agreed), then the coach dashboard
+      router.replace((await coachEntryRoute()) as any);
     } catch (err: any) {
       const errMsg = err.message || 'An unexpected error occurred.';
       setError(errMsg);

@@ -989,6 +989,16 @@ export interface WatchLiveTelemetry {
   profile?: SensorProfile;
   /** Session id echoed from START_SESSION (absent on older watch builds) */
   sid?: string;
+  /** The watch locked itself: its wearer must be verified again on this phone */
+  locked?: boolean;
+  /** Why it locked: 'off_wrist' (taken off) or 'check' (older watch builds locked on checks) */
+  lockWhy?: 'off_wrist' | 'check';
+  /** Times the watch came off the wrist only briefly (too short to lock) this session */
+  blips?: number;
+  /** Times the heart rate changed in a way one person's heart doesn't (watch handed over?) */
+  hrAnomalies?: number;
+  /** Jump-like movements the watch didn't count (the heart rate didn't rise: arm swinging?) */
+  jumpsRejected?: number;
 }
 
 const optionalNumber = (v: unknown): number | undefined => {
@@ -1126,6 +1136,11 @@ export function startLiveTelemetrySubscription(
         cadence: optionalNumber(parsed.cad),
         profile: typeof parsed.prof === 'string' ? (parsed.prof as SensorProfile) : undefined,
         sid: typeof parsed.sid === 'string' && parsed.sid ? parsed.sid : undefined,
+        locked: parsed.lock === true,
+        lockWhy: parsed.lockWhy === 'off_wrist' || parsed.lockWhy === 'check' ? parsed.lockWhy : undefined,
+        blips: optionalNumber(parsed.blip),
+        hrAnomalies: optionalNumber(parsed.hrj),
+        jumpsRejected: optionalNumber(parsed.jrej),
       };
       onTelemetry(telemetry);
     } catch {
@@ -1305,6 +1320,59 @@ export function sendSessionControlCommand(
     }
   });
   return commandQueue;
+}
+
+// ─── Wearer verification ─────────────────────────────────────
+
+/** Name and jersey shown on the watch during a session, so the coach can check whose it is. */
+export function sendWearerIdentityToWatch(
+  wearer: { name: string; jersey?: string | null },
+  watchNodeId?: string
+) {
+  // Plain "WEARER=<jersey>|<name>": no ':' or '{', which older watch builds would read
+  // as a session start. Strip those and other command characters from the name.
+  const clean = (v: string) => v.replace(/[:{}[\]|"=;\\]/g, '').trim();
+  const name = clean(wearer.name).slice(0, 24) || 'Athlete';
+  const jersey = wearer.jersey ? clean(wearer.jersey).slice(0, 3) : '';
+  return sendSessionControlCommand(`WEARER=${jersey}|${name}`, watchNodeId);
+}
+
+/** The athlete just verified on this phone, next to the watch: unlock it. */
+export function sendWearerVerifiedToWatch(watchNodeId?: string) {
+  return sendSessionControlCommand('VERIFY_OK', watchNodeId);
+}
+
+/** Identity check: the watch buzzes and counts down while the athlete confirms on this phone. */
+export function sendWearerCheckToWatch(watchNodeId?: string) {
+  return sendSessionControlCommand('VERIFY_REQ', watchNodeId);
+}
+
+/** The identity check's time ran out: the watch stops showing it (it never stopped counting). */
+export function sendWearerCheckEndToWatch(watchNodeId?: string) {
+  return sendSessionControlCommand('VERIFY_END', watchNodeId);
+}
+
+/** Taken off again: the watch shows that only the coach can unlock it now. */
+export function sendAwaitingCoachToWatch(watchNodeId?: string) {
+  return sendSessionControlCommand('VERIFY_COACH', watchNodeId);
+}
+
+/**
+ * Signal strength (dBm) of the connected watch, or null when it isn't connected.
+ * Around -60 means the phone is right next to the watch; below about -80 it is
+ * several metres away or in a bag across the field.
+ */
+export async function readWatchSignalStrength(): Promise<number | null> {
+  const device = activeTelemetryDevice;
+  if (!device) return null;
+  try {
+    const connected = await getBleManager().isDeviceConnected(device.id);
+    if (!connected) return null;
+    const updated = await getBleManager().readRSSIForDevice(device.id);
+    return typeof updated.rssi === 'number' ? updated.rssi : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function sendSessionPauseToWatch(watchNodeId?: string) {
@@ -1804,6 +1872,11 @@ function monitorLinkMessages(device: Device) {
         if (error || !characteristic?.value) return;
         try {
           const p = JSON.parse(base64ToUtf8(characteristic.value));
+          // The watch says it's still running a session the phone has already ended
+          if (p?.t === 'sync' && p.active === true) {
+            endOrphanedWatchSession().catch(() => undefined);
+            return;
+          }
           // The watch repeats some messages; one prompt at a time is enough
           if ((p?.t === 'unlink_request' || p?.t === 'unlinked') && Date.now() - lastUnlinkEventAt > 15_000) {
             lastUnlinkEventAt = Date.now();
@@ -1817,6 +1890,22 @@ function monitorLinkMessages(device: Device) {
   } catch {
     linkMonitorSub = null;
   }
+}
+
+/**
+ * The watch is still in a session but the phone isn't: the phone's END never arrived
+ * (watch out of range, or taken off and left behind when the session ended). Without this
+ * the watch would sit on that session, e.g. on its "watch was taken off" lock screen,
+ * forever. Only after the phone restored any saved run, so a live session is never ended.
+ */
+let lastOrphanEndAt = 0;
+async function endOrphanedWatchSession(): Promise<void> {
+  if (Date.now() - lastOrphanEndAt < 5_000) return;
+  lastOrphanEndAt = Date.now();
+  await trackingService.restored;
+  if (trackingService.getState().isActive) return;
+  console.log('[watchLink] Watch still in an ended session -> sending END');
+  await writeToLinkedWatch(SESSION_END_CMD);
 }
 
 async function writeToLinkedWatch(payload: string): Promise<boolean> {

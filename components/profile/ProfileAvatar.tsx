@@ -1,10 +1,17 @@
-import { pickAndUploadProfilePhoto, removeProfilePhoto } from '@/lib/profilePhoto';
+import {
+  getPhotoLockStatus,
+  pickAndUploadProfilePhoto,
+  removeProfilePhoto,
+  requestProfilePhotoChange,
+} from '@/lib/profilePhoto';
 import React, { useState } from 'react';
 import { Alert, StyleSheet, View } from 'react-native';
 import { ActivityIndicator, Avatar, IconButton, TouchableRipple, useTheme } from 'react-native-paper';
 
 /**
  * Avatar that shows the user's photo (or initials) and lets them change/remove it.
+ * For athletes (`athlete` set) the photo is what face checks compare with: it must show
+ * one clear face, and once it's been used it is locked: changes go to the coach.
  */
 export default function ProfileAvatar({
   userId,
@@ -12,12 +19,15 @@ export default function ProfileAvatar({
   photoUrl,
   onChange,
   size = 72,
+  athlete,
 }: {
   userId: string | null;
   initials: string;
   photoUrl: string | null;
   onChange: (url: string | null) => void;
   size?: number;
+  /** Set for athletes: face-check rules apply */
+  athlete?: { id: number | null; name: string };
 }) {
   const theme = useTheme();
   const [busy, setBusy] = useState(false);
@@ -26,7 +36,7 @@ export default function ProfileAvatar({
     if (!userId) return;
     setBusy(true);
     try {
-      const url = await pickAndUploadProfilePhoto(userId);
+      const url = await pickAndUploadProfilePhoto(userId, { requireSingleFace: !!athlete });
       if (url) onChange(url);
     } catch (err: any) {
       Alert.alert('Could not update photo', err?.message || 'Please try again.');
@@ -48,8 +58,47 @@ export default function ProfileAvatar({
     }
   };
 
-  const openMenu = () => {
+  const requestChange = async () => {
+    if (!userId || !athlete) return;
+    setBusy(true);
+    try {
+      const sent = await requestProfilePhotoChange(userId, athlete);
+      if (sent) {
+        Alert.alert(
+          'Sent to your coach',
+          'Your new profile picture will be used once your coach approves it. Until then face checks use your current picture.'
+        );
+      }
+    } catch (err: any) {
+      Alert.alert('Could not send photo', err?.message || 'Please try again.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openMenu = async () => {
     if (busy) return;
+    if (athlete && userId && photoUrl) {
+      let status = { locked: false, pendingRequest: false };
+      try {
+        status = await getPhotoLockStatus(userId);
+      } catch {}
+      if (status.locked) {
+        Alert.alert(
+          'Profile picture locked',
+          status.pendingRequest
+            ? 'Your coach is reviewing the new picture you sent. Face checks use your current picture until then.'
+            : 'Face checks compare your face with this picture, so only your coach can change it. Send a new photo of your face for approval?',
+          status.pendingRequest
+            ? [{ text: 'OK' }]
+            : [
+                { text: 'Send new photo', onPress: requestChange },
+                { text: 'Cancel', style: 'cancel' },
+              ]
+        );
+        return;
+      }
+    }
     if (!photoUrl) return void choose();
     Alert.alert('Profile photo', undefined, [
       { text: 'Choose new photo', onPress: choose },

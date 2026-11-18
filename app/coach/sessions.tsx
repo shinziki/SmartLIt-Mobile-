@@ -1,8 +1,9 @@
 import { useFocusEffect } from '@react-navigation/native';
 import { useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, Pressable, RefreshControl, ScrollView, StyleSheet, Vibration, View } from 'react-native';
-import { notifySessionEvent } from '@/lib/sessionNotifications';
+import { Alert, Pressable, RefreshControl, ScrollView, StyleSheet, View } from 'react-native';
+
+import { athletePresence, subscribeCoachLive } from '@/lib/coachLive';
 import {
   ActivityIndicator,
   Button,
@@ -16,6 +17,11 @@ import {
   useTheme,
 } from 'react-native-paper';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { Image } from 'expo-image';
+
+import { getJerseyNumbersByAthlete } from '@/lib/coachService';
+import { getProfilePhotoUrls } from '@/lib/profilePhoto';
+import { VERIFY_REASON_LABEL, VerifyReason } from '@/lib/wearerVerification';
 
 import {
   AthleteSessionResult,
@@ -26,13 +32,45 @@ import {
   getSessionProgress,
   getSessionResults,
   getUpcomingSessions,
+  invalidateSessionsCache,
   isSessionEnded,
   isSessionProgressAvailable,
+  reviewWearerVerification,
   SessionOutcome,
   sessionOutcome,
   SessionProgress,
   SessionType,
+  VerifyStatus,
 } from '../../lib/sessionService';
+
+// ─── Wearer verification (is the athlete wearing their own watch?) ───
+
+const VERIFY_BADGE: Record<Exclude<VerifyStatus, 'verified'>, { icon: string; color: string; bg: string; label: string }> = {
+  checking: { icon: 'shield-alert-outline', color: '#92400E', bg: '#FEF3C7', label: 'Verifying wearer…' },
+  unverified: { icon: 'shield-off-outline', color: '#B91C1C', bg: '#FEE2E2', label: 'Unverified wearer' },
+  cleared: { icon: 'shield-check-outline', color: '#2E7D32', bg: '#DCFCE7', label: 'Cleared by coach' },
+  absent: { icon: 'account-cancel-outline', color: '#7F1D1D', bg: '#FECACA', label: 'Marked absent' },
+};
+
+const reasonLabel = (r: string | null | undefined) =>
+  r && r in VERIFY_REASON_LABEL ? VERIFY_REASON_LABEL[r as VerifyReason] : null;
+
+/** Photo, or initials when the athlete has none. */
+function AthleteAvatar({ name, photo }: { name: string; photo?: string }) {
+  const initials = name
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((w) => w[0]?.toUpperCase())
+    .join('');
+  return photo ? (
+    <Image source={{ uri: photo }} style={styles.avatar} contentFit="cover" />
+  ) : (
+    <View style={[styles.avatar, styles.avatarFallback]}>
+      <Text style={styles.avatarInitials}>{initials || '?'}</Text>
+    </View>
+  );
+}
 
 // ─── How each athlete's session ended (from tbl_session_metrics) ───
 
@@ -98,9 +136,15 @@ interface SessionCardProps {
   progress: Map<string, SessionProgress>;
   /** Saved results keyed "sessionId:athleteId" */
   results: Map<string, AthleteSessionResult>;
+  /** Jersey numbers by athlete id */
+  jerseys: Map<number, string>;
+  /** Profile photo URLs by the athlete's user id */
+  photos: Map<string, string>;
+  /** After the coach clears / marks absent an unverified athlete */
+  onReviewed: () => void;
 }
 
-function SessionCard({ session, onDelete, onEdit, progress, results }: SessionCardProps) {
+function SessionCard({ session, onDelete, onEdit, progress, results, jerseys, photos, onReviewed }: SessionCardProps) {
   const theme = useTheme();
   const [showAttendees, setShowAttendees] = useState(false);
   // Athletes whose result details are open
@@ -140,6 +184,36 @@ function SessionCard({ session, onDelete, onEdit, progress, results }: SessionCa
     const p = progressOf(a.athleteId);
     return p && athleteSyncState(p) === 'synced';
   }).length;
+  const unverifiedCount = attendees.filter((a) => progressOf(a.athleteId)?.verifyStatus === 'unverified').length;
+
+  const reviewWearer = (athleteId: number, name: string, reason: string | null) => {
+    const why = reasonLabel(reason);
+    Alert.alert(
+      'Unverified wearer',
+      `${name}'s watch could not be confirmed as worn by ${name}${why ? ` (${why})` : ''}.\n\nCheck with the athlete, then decide.`,
+      [
+        { text: 'Later', style: 'cancel' },
+        {
+          text: 'Mark absent',
+          style: 'destructive',
+          onPress: async () => {
+            const res = await reviewWearerVerification(Number(session.id), athleteId, 'absent');
+            if (!res.success) Alert.alert('Could not save', res.message ?? 'Try again.');
+            onReviewed();
+          },
+        },
+        {
+          text: 'Keep attendance',
+          onPress: async () => {
+            const res = await reviewWearerVerification(Number(session.id), athleteId, 'cleared');
+            if (!res.success) Alert.alert('Could not save', res.message ?? 'Try again.');
+            onReviewed();
+          },
+        },
+      ]
+    );
+  };
+
   const outsideCount = attendees.filter((a) => {
     const p = progressOf(a.athleteId);
     return p && boundaryOf(p) === 'outside';
@@ -265,6 +339,14 @@ function SessionCard({ session, onDelete, onEdit, progress, results }: SessionCa
                 </Text>
               </View>
             )}
+            {unverifiedCount > 0 && (
+              <View style={[styles.syncChip, { backgroundColor: VERIFY_BADGE.unverified.bg }]}>
+                <Icon source={VERIFY_BADGE.unverified.icon} size={12} color={VERIFY_BADGE.unverified.color} />
+                <Text style={[styles.syncChipText, { color: VERIFY_BADGE.unverified.color }]}>
+                  {unverifiedCount} to review
+                </Text>
+              </View>
+            )}
             {outsideCount > 0 && (
               <View style={[styles.syncChip, { backgroundColor: BOUNDARY_BADGE.outside.bg }]}>
                 <Icon source={BOUNDARY_BADGE.outside.icon} size={12} color={BOUNDARY_BADGE.outside.color} />
@@ -320,8 +402,11 @@ function SessionCard({ session, onDelete, onEdit, progress, results }: SessionCa
                 ]}
               >
               <View style={styles.attendeePill}>
+                <AthleteAvatar name={att.athleteName} photo={att.userId ? photos.get(att.userId) : undefined} />
                 <View style={styles.athleteIdBadge}>
-                  <Text style={styles.athleteIdText}>ID #{att.athleteId}</Text>
+                  <Text style={styles.athleteIdText}>
+                    {jerseys.get(Number(att.athleteId)) ? `#${jerseys.get(Number(att.athleteId))}` : `ID #${att.athleteId}`}
+                  </Text>
                 </View>
                 <Text
                   variant="bodySmall"
@@ -332,30 +417,44 @@ function SessionCard({ session, onDelete, onEdit, progress, results }: SessionCa
                 </Text>
                 {(() => {
                   const p = progressOf(att.athleteId);
-                  if (!p) return <Icon source="check-circle" size={14} color="#2E7D32" />;
-                  const badge = SYNC_BADGE[athleteSyncState(p)];
-                  const detail =
-                    athleteSyncState(p) === 'live' && p.totalDrills > 0
-                      ? ` · Drill ${Math.min(p.drillsCompleted + 1, p.totalDrills)}/${p.totalDrills}`
-                      : athleteSyncState(p) === 'pending' && p.syncedAt
-                      ? ` · last ${new Date(p.syncedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
-                      : '';
-                  const zone = boundaryOf(p);
+                  // Same live status as the coach's Home monitor
+                  const presence = athletePresence(att, p);
+                  const presenceChip = (
+                    <View style={[styles.syncChip, { backgroundColor: presence.bg }]}>
+                      <Icon source={presence.icon} size={12} color={presence.fg} />
+                      <Text style={[styles.syncChipText, { color: presence.fg }]}>
+                        {presence.label}
+                        {presence.detail ? ` · ${presence.detail}` : ''}
+                      </Text>
+                    </View>
+                  );
+                  if (!p) return presenceChip;
+                  // Outside / stopped are in the status above; only "near the edge" is extra
+                  const zone = boundaryOf(p) === 'near_edge' ? ('near_edge' as const) : null;
+                  const vs = p.verifyStatus && p.verifyStatus !== 'verified' ? p.verifyStatus : null;
                   return (
                     <View style={{ alignItems: 'flex-end', gap: 3 }}>
-                      <View style={[styles.syncChip, { backgroundColor: badge.bg }]}>
-                        <Icon source={badge.icon} size={12} color={badge.color} />
-                        <Text style={[styles.syncChipText, { color: badge.color }]}>
-                          {badge.label}
-                          {detail}
-                        </Text>
-                      </View>
+                      {vs && (
+                        <Pressable
+                          disabled={vs !== 'unverified'}
+                          onPress={() => reviewWearer(att.athleteId, att.athleteName, p.verifyReason ?? null)}
+                          style={[styles.syncChip, { backgroundColor: VERIFY_BADGE[vs].bg }]}
+                        >
+                          <Icon source={VERIFY_BADGE[vs].icon} size={12} color={VERIFY_BADGE[vs].color} />
+                          <Text style={[styles.syncChipText, { color: VERIFY_BADGE[vs].color }]}>
+                            {VERIFY_BADGE[vs].label}
+                            {vs === 'unverified' && reasonLabel(p.verifyReason) ? ` · ${reasonLabel(p.verifyReason)}` : ''}
+                            {vs === 'unverified' ? ' · Review' : ''}
+                          </Text>
+                        </Pressable>
+                      )}
+                      {presenceChip}
                       {zone && (
                         <View style={[styles.syncChip, { backgroundColor: BOUNDARY_BADGE[zone].bg }]}>
                           <Icon source={BOUNDARY_BADGE[zone].icon} size={12} color={BOUNDARY_BADGE[zone].color} />
                           <Text style={[styles.syncChipText, { color: BOUNDARY_BADGE[zone].color }]}>
                             {BOUNDARY_BADGE[zone].label}
-                            {zone !== 'stopped' && p.boundaryMeters != null ? ` · ${p.boundaryMeters}m` : ''}
+                            {p.boundaryMeters != null ? ` · ${p.boundaryMeters}m` : ''}
                           </Text>
                         </View>
                       )}
@@ -367,7 +466,7 @@ function SessionCard({ session, onDelete, onEdit, progress, results }: SessionCa
               {/* Check-in time */}
               <Text variant="labelSmall" style={[styles.attendeeLine, { color: theme.colors.onSurfaceVariant }]}>
                 Checked in {fmtClock(att.acceptedAt)}
-                {att.status === 'late' ? ' · Late' : ' · On time'}
+                {att.status === 'absent' ? ' · Marked absent' : att.status === 'late' ? ' · Late' : ' · On time'}
               </Text>
 
               {/* How their session went */}
@@ -434,6 +533,22 @@ export default function CoachSessionsScreen() {
   const [tick, setTick] = useState(0);
   const [progress, setProgress] = useState<Map<string, SessionProgress>>(new Map());
   const [results, setResults] = useState<Map<string, AthleteSessionResult>>(new Map());
+  const [jerseys, setJerseys] = useState<Map<number, string>>(new Map());
+  const [photos, setPhotos] = useState<Map<string, string>>(new Map());
+
+  // Jersey numbers and photos on the roster, so the coach can match faces to watches
+  const attendeeUsersKey = Array.from(
+    new Set(sessions.flatMap((s) => (s.acceptedAthletes || []).map((a) => a.userId).filter(Boolean) as string[]))
+  )
+    .sort()
+    .join(',');
+  useEffect(() => {
+    getJerseyNumbersByAthlete().then(setJerseys).catch(() => undefined);
+  }, [sessions.length]);
+  useEffect(() => {
+    if (!attendeeUsersKey) return;
+    getProfilePhotoUrls(attendeeUsersKey.split(',')).then(setPhotos).catch(() => undefined);
+  }, [attendeeUsersKey]);
 
   // Re-evaluate every 30s so sessions end automatically once their end time passes.
   useEffect(() => {
@@ -441,19 +556,29 @@ export default function CoachSessionsScreen() {
     return () => clearInterval(id);
   }, []);
 
-  // Athletes' live / pending-sync / synced status and venue boundary. Every 30s normally,
-  // every 10s while any athlete is training, so "outside venue" shows up quickly.
+  // Athletes' live status and venue boundary: refreshed the moment an athlete's phone
+  // uploads (realtime), with the 30 s tick as a safety net
   const sessionIdsKey = sessions.map((s) => s.id).join(',');
   const [fastTick, setFastTick] = useState(0);
-  const anyLive = Array.from(progress.values()).some((p) => athleteSyncState(p) === 'live');
+  // A new check-in arrives: reload the roster (set below, once loadSessions exists)
+  const loadSessionsRef = useRef<(() => void) | null>(null);
   useEffect(() => {
-    if (!anyLive) return;
-    const id = setInterval(() => setFastTick((t) => t + 1), 10_000);
-    return () => clearInterval(id);
-  }, [anyLive]);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const unsubscribe = subscribeCoachLive(({ table }) => {
+      if (table === 'attendees') invalidateSessionsCache();
+      if (timer) return;
+      timer = setTimeout(() => {
+        timer = null;
+        if (table === 'attendees') loadSessionsRef.current?.();
+        setFastTick((t) => t + 1);
+      }, 400);
+    });
+    return () => {
+      unsubscribe();
+      if (timer) clearTimeout(timer);
+    };
+  }, []);
 
-  // Alert the coach once per athlete each time they go outside the venue
-  const alertedOutside = useRef<Set<string>>(new Set());
   useEffect(() => {
     if (!sessionIdsKey) return;
     let cancelled = false;
@@ -464,31 +589,15 @@ export default function CoachSessionsScreen() {
     getSessionProgress(sessionIdsKey.split(','))
       .then((map) => {
         if (cancelled) return;
+        // (Alerts for leaving the venue / unverified wearers come from the coach layout)
         setProgress(map);
-        for (const [key, p] of map) {
-          const zone = boundaryOf(p);
-          if (zone === 'outside' && !alertedOutside.current.has(key)) {
-            alertedOutside.current.add(key);
-            const session = sessions.find((x) => String(x.id) === String(p.sessionId));
-            const who =
-              session?.acceptedAthletes?.find((a) => Number(a.athleteId) === p.athleteId)?.athleteName ??
-              `Athlete #${p.athleteId}`;
-            Vibration.vibrate([0, 400, 200, 400]);
-            notifySessionEvent(
-              'Athlete outside the venue ⛔',
-              `${who} left the ${session?.title ?? 'session'} area${p.boundaryMeters != null ? ` (${p.boundaryMeters}m from center)` : ''}.`
-            );
-          } else if (zone !== 'outside') {
-            alertedOutside.current.delete(key); // back inside: alert again if they leave again
-          }
-        }
       })
       .catch(() => undefined);
     return () => {
       cancelled = true;
     };
-    // sessions is read for names only; refetch follows the ids and the ticks
-  }, [sessionIdsKey, tick, fastTick]); // eslint-disable-line react-hooks/exhaustive-deps
+    // Refetch follows the ids, the 30 s tick and realtime changes
+  }, [sessionIdsKey, tick, fastTick]);
 
   const activeSessions = sessions.filter((s) => !isSessionEnded(s));
   const endedSessions = sessions.filter((s) => isSessionEnded(s));
@@ -511,6 +620,7 @@ export default function CoachSessionsScreen() {
       loadSessions(false);
     }, [loadSessions])
   );
+  loadSessionsRef.current = () => loadSessions(false);
 
   const handleEditSession = (sessionId: string | number) => {
     router.push({ pathname: '/coach/add-session', params: { id: String(sessionId) } } as any);
@@ -630,6 +740,9 @@ export default function CoachSessionsScreen() {
                   onEdit={handleEditSession}
                   progress={progress}
                   results={results}
+                  jerseys={jerseys}
+                  photos={photos}
+                  onReviewed={() => setTick((t) => t + 1)}
                 />
               ))}
               {endedSessions.length > 0 && (
@@ -647,6 +760,9 @@ export default function CoachSessionsScreen() {
                       onDelete={handleDeleteSession}
                       progress={progress}
                       results={results}
+                      jerseys={jerseys}
+                      photos={photos}
+                      onReviewed={() => setTick((t) => t + 1)}
                     />
                   ))}
                 </>
@@ -662,6 +778,9 @@ export default function CoachSessionsScreen() {
 // ─── Styles ───────────────────────────────────────────────────
 
 const styles = StyleSheet.create({
+  avatar: { width: 30, height: 30, borderRadius: 15 },
+  avatarFallback: { backgroundColor: '#CBD5E1', alignItems: 'center', justifyContent: 'center' },
+  avatarInitials: { fontSize: 12, fontWeight: '800', color: '#334155' },
   safeArea: {
     flex: 1,
   },

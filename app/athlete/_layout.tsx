@@ -9,7 +9,8 @@ import {
   subscribeWatchUnlinkEvents,
 } from '@/lib/ble-manager';
 import { lookupActiveDeviceLink, unlinkWatchDeviceOfflineSafe } from '@/lib/deviceLink';
-import { listenForNotificationTaps, registerForPushNotifications } from '@/lib/pushNotifications';
+import { whenConsented } from '@/lib/privacyConsent';
+import { keepPushRegistered, listenForNotificationTaps } from '@/lib/pushNotifications';
 import { supabase } from '@/lib/supabase';
 import { Icon, useTheme } from 'react-native-paper';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -51,10 +52,28 @@ export default function AthleteLayout() {
     };
   }, []);
 
-  // Push notifications (new sessions) even when the app is closed; tap opens Check-in
+  // Push notifications (new sessions) even when the app is closed; tap opens Check-in.
+  // Re-registers on a new token or when the app returns while not yet registered.
+  // Starts only once the athlete has agreed to the privacy notice, so the notification
+  // permission prompt never comes before the consent screen.
   useEffect(() => {
-    registerForPushNotifications().catch(() => undefined);
-    return listenForNotificationTaps((route) => router.push(route as any));
+    let stopKeeping: (() => void) | null = null;
+    let stopWaiting: (() => void) | null = null;
+    let cancelled = false;
+    supabase.auth.getSession().then(({ data }) => {
+      const userId = data.session?.user?.id;
+      if (!userId || cancelled) return;
+      stopWaiting = whenConsented(userId, () => {
+        if (!cancelled) stopKeeping = keepPushRegistered();
+      });
+    });
+    const stopTaps = listenForNotificationTaps((route) => router.push(route as any));
+    return () => {
+      cancelled = true;
+      stopWaiting?.();
+      stopKeeping?.();
+      stopTaps();
+    };
   }, []);
 
   // Unlink started on the watch: confirm here (like a phone-started unlink is confirmed
@@ -167,6 +186,13 @@ export default function AthleteLayout() {
         name="smartwatch-setup"
         options={{
           href: null,
+        }}
+      />
+      <Tabs.Screen
+        name="privacy-consent"
+        options={{
+          href: null,
+          tabBarStyle: { display: 'none' },
         }}
       />
       <Tabs.Screen

@@ -29,6 +29,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { getCategoryConfig } from '@/components/DrillsEditor';
+import WearerLockOverlay from '@/components/WearerLockOverlay';
 import {
   METRIC_DEFINITIONS,
   MetricType,
@@ -50,9 +51,9 @@ import {
   startLiveTelemetrySubscription,
 } from '@/lib/ble-manager';
 import { getActiveDeviceLink } from '@/lib/deviceLink';
-import { usePhoneJumpDetector } from '@/lib/phoneJumpDetector';
 import { notifySessionEnded, prepareSessionNotifications } from '@/lib/sessionNotifications';
 import { createVenueBoundaryGuard } from '@/lib/venueBoundary';
+import { wearerGuard } from '@/lib/wearerVerification';
 import {
   getCurrentAthleteRecord,
   getNextSessionForAthlete,
@@ -146,9 +147,6 @@ export default function LiveTrackingScreen() {
   const [pinging, setPinging] = useState(false);
   const [pingFeedback, setPingFeedback] = useState<string | null>(null);
 
-  // Phone accelerometer jump detection (more reliable than wrist IMU)
-  const [usePhoneJumps, setUsePhoneJumps] = useState(true);
-
   // TEMP: test zone override state — must be declared before drillTracksJumps
   const [testZoneOverride, setTestZoneOverride] = useState<string | null>(null);
 
@@ -163,16 +161,6 @@ export default function LiveTrackingScreen() {
     : getDrillTargetMetrics(currentDrillForHook);
   const drillTracksJumps = effectiveTargetMetrics.includes('jumps');
 
-  const { available: phoneSensorAvailable } = usePhoneJumpDetector(
-    usePhoneJumps && state.isActive && !state.isPaused && drillTracksJumps,
-    () => trackingService.addPhoneJump()
-  );
-
-  useEffect(() => {
-    const active = usePhoneJumps && phoneSensorAvailable === true && drillTracksJumps;
-    trackingService.setPhoneJumpDetection(active);
-    return () => trackingService.setPhoneJumpDetection(false);
-  }, [usePhoneJumps, phoneSensorAvailable, drillTracksJumps]);
 
   // Pulse animation for live sync indicator
   const pulseAnim = useRef(new Animated.Value(1)).current;
@@ -307,6 +295,13 @@ export default function LiveTrackingScreen() {
       unsubscribe();
     };
     // Re-subscribe per run: starting a session reconnects to the watch
+  }, [watchNodeId, runKey]);
+
+  // Wearer verification: watch taken off / random identity checks during the run
+  useEffect(() => {
+    if (!runKey) return;
+    wearerGuard.start(watchNodeId);
+    return () => wearerGuard.stop();
   }, [watchNodeId, runKey]);
 
   // Start tracking if the screen was opened without an active session
@@ -1351,21 +1346,16 @@ export default function LiveTrackingScreen() {
             </Button>
           </View>
 
-          {/* Phone jump detector toggle — only relevant for jump regimes */}
+          {/* Jumps are counted by the watch only (each one checked to be a real jump) */}
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
             {drillTracksJumps && (
-              <Chip
-                compact
-                icon={usePhoneJumps ? 'cellphone-check' : 'watch'}
-                selected={usePhoneJumps}
-                disabled={phoneSensorAvailable === false}
-                onPress={() => setUsePhoneJumps((v) => !v)}
-              >
-                {phoneSensorAvailable === false
-                  ? 'Phone sensor unavailable'
-                  : usePhoneJumps
-                    ? 'Jumps: Phone (hold phone)'
-                    : 'Jumps: Watch'}
+              <Chip compact icon="watch">
+                Jumps: counted by watch
+              </Chip>
+            )}
+            {drillTracksJumps && state.watchJumpsRejected > 0 && (
+              <Chip compact icon="alert-circle-outline" textStyle={{ color: '#B45309' }}>
+                {state.watchJumpsRejected} not counted (heart rate didn&apos;t rise)
               </Chip>
             )}
 
@@ -1525,6 +1515,9 @@ export default function LiveTrackingScreen() {
           </Surface>
         </View>
       )}
+
+      {/* ─── Watch locked: verify it's the athlete wearing it ─── */}
+      <WearerLockOverlay hidden={rpePromptVisible || !!summaryData} />
 
       {/* ─── Session RPE prompt (CR-10) ─── */}
       {rpePromptVisible && !summaryData && (

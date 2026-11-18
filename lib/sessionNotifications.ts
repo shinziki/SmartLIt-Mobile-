@@ -1,5 +1,5 @@
 import * as Notifications from 'expo-notifications';
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 
 /**
  * System notifications for session events, so the athlete hears about the end of a
@@ -9,14 +9,25 @@ import { Platform } from 'react-native';
 const CHANNEL_ID = 'session-alerts';
 let prepared: Promise<boolean> | null = null;
 
+// While the coach app is open, live alerts come from realtime (coachLive.ts); the
+// database's push for the same event is then hidden so nothing shows twice
+let coachLiveForeground = false;
+export function setCoachLiveForeground(on: boolean) {
+  coachLiveForeground = on;
+}
+
 // Show the notification even while the app is open on screen
 Notifications.setNotificationHandler({
-  handleNotification: async () => ({
-    shouldShowBanner: true,
-    shouldShowList: true,
-    shouldPlaySound: true,
-    shouldSetBadge: false,
-  }),
+  handleNotification: async (notification) => {
+    const data = notification.request.content.data as { type?: string } | undefined;
+    const duplicate = data?.type === 'coach_live' && coachLiveForeground && AppState.currentState === 'active';
+    return {
+      shouldShowBanner: !duplicate,
+      shouldShowList: !duplicate,
+      shouldPlaySound: !duplicate,
+      shouldSetBadge: false,
+    };
+  },
 });
 
 /**

@@ -643,7 +643,7 @@ export default function HistoryScreen() {
           <ActivityIndicator style={{ marginTop: 24 }} />
         ) : error ? (
           <Text style={{ color: theme.colors.error, textAlign: 'center' }}>
-            Couldn't load history: {error}
+            Couldn&apos;t load history: {error}
           </Text>
         ) : records.length === 0 ? (
           <View style={styles.emptyList}>

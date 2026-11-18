@@ -5,7 +5,9 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { useFocusEffect, useIsFocused } from '@react-navigation/native';
 import { useRouter } from 'expo-router';
 
+import PhotoRequestsCard from '@/components/coach/PhotoRequestsCard';
 import { InitialsAvatar, JerseyBadge, LiveStatusPill, ReadinessPill } from '@/components/coach/readiness';
+import { subscribeCoachLive } from '@/lib/coachLive';
 import { getLiveProgressByAthlete, SessionProgress } from '@/lib/sessionService';
 import { AthleteSummary, getTeamOverview } from '@/lib/coachService';
 
@@ -33,14 +35,21 @@ export default function CoachAthletesScreen() {
         .then((m) => !cancelled && setLive(m))
         .catch(() => undefined);
     refresh();
-    const id = setInterval(refresh, 15_000);
+    // Instantly on every upload / check-in, with a slower poll as a safety net
+    const unsubscribe = subscribeCoachLive(() => refresh());
+    const id = setInterval(refresh, 60_000);
     return () => {
       cancelled = true;
+      unsubscribe();
       clearInterval(id);
     };
   }, [isFocused]);
 
+  // Reloads the profile picture requests along with the list
+  const [photoRefresh, setPhotoRefresh] = useState(0);
+
   const load = useCallback(async () => {
+    setPhotoRefresh((n) => n + 1);
     try {
       const overview = await getTeamOverview();
       setAthletes(overview.athletes);
@@ -157,6 +166,7 @@ export default function CoachAthletesScreen() {
             renderItem={renderItem}
             contentContainerStyle={styles.list}
             showsVerticalScrollIndicator={false}
+            ListHeaderComponent={<PhotoRequestsCard refreshKey={photoRefresh} />}
             refreshControl={
               <RefreshControl
                 refreshing={refreshing}

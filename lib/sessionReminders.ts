@@ -1,0 +1,146 @@
+import * as Notifications from 'expo-notifications';
+import { Platform } from 'react-native';
+
+import { prepareSessionNotifications } from './sessionNotifications';
+import { DbSession, getCheckInPhase } from './sessionService';
+
+/**
+ * "Your session is starting" reminders, scheduled on the phone itself so they go off at
+ * the session's start time even when the app is closed (or the phone is offline):
+ *
+ *   at the start time     "Your clock is ticking: start your session now"
+ *   5 minutes later       "You haven't started yet" (only if it still hasn't started)
+ *
+ * Only for sessions the athlete accepted / checked in to (everyone hears about a new
+ * session from the "new session" push). Both are cancelled once the athlete starts the
+ * session. Re-synced whenever the athlete's sessions load, so new, changed, withdrawn or
+ * finished sessions stay right.
+ */
+
+const CHANNEL_ID = 'session-alerts';
+const START_PREFIX = 'sa-start-';
+const NUDGE_PREFIX = 'sa-nudge-';
+const NUDGE_AFTER_MS = 5 * 60_000;
+/** Only sessions starting within this long are scheduled (re-synced on every app open). */
+const LOOKAHEAD_MS = 14 * 24 * 60 * 60_000;
+
+const startTrigger = (date: Date): Notifications.NotificationTriggerInput => ({
+  type: Notifications.SchedulableTriggerInputTypes.DATE,
+  date,
+  ...(Platform.OS === 'android' ? { channelId: CHANNEL_ID } : {}),
+});
+
+async function scheduleFor(session: DbSession, startsAt: Date): Promise<void> {
+  const id = String(session.id);
+  const where = session.locationType === 'at_home' ? 'At home' : session.venueName || 'the venue';
+  const data = { type: 'session_start', sessionId: id };
+  await Notifications.scheduleNotificationAsync({
+    identifier: START_PREFIX + id,
+    content: {
+      title: '⏰ Your session is starting',
+      body: `${session.title} · ${where}. Your clock is ticking — start your session now.`,
+      sound: true,
+      data,
+    },
+    trigger: startTrigger(startsAt),
+  });
+  await Notifications.scheduleNotificationAsync({
+    identifier: NUDGE_PREFIX + id,
+    content: {
+      title: 'You haven’t started yet',
+      body: `${session.title} began 5 minutes ago. Open SmartAthlete and tap Start Session.`,
+      sound: true,
+      data,
+    },
+    trigger: startTrigger(new Date(startsAt.getTime() + NUDGE_AFTER_MS)),
+  });
+}
+
+/**
+ * Makes the scheduled reminders match the athlete's upcoming sessions. Sessions the
+ * athlete declined, was marked absent from, or already finished get none.
+ */
+export async function syncSessionReminders(
+  sessions: DbSession[],
+  athleteId: number | null | undefined,
+  finishedIds: Set<string> = new Set()
+): Promise<void> {
+  try {
+    if (!(await prepareSessionNotifications())) return;
+    const now = Date.now();
+    const wanted = new Map<string, { session: DbSession; startsAt: Date }>();
+    for (const s of sessions) {
+      const id = String(s.id);
+      if (!/^\d+$/.test(id) || finishedIds.has(id)) continue;
+      const mine = athleteId != null ? s.acceptedAthletes?.find((a) => Number(a.athleteId) === Number(athleteId)) : null;
+      if (!mine || mine.status === 'absent') continue;
+      const { phase, startsAt } = getCheckInPhase(s);
+      if (phase === 'ended' || !startsAt) continue;
+      // Already past the start: only the "not started yet" nudge can still be useful
+      if (startsAt.getTime() + NUDGE_AFTER_MS <= now || startsAt.getTime() - now > LOOKAHEAD_MS) continue;
+      wanted.set(id, { session: s, startsAt });
+    }
+
+    const scheduled = await Notifications.getAllScheduledNotificationsAsync();
+    const have = new Set<string>();
+    for (const n of scheduled) {
+      const ident = n.identifier;
+      const prefix = ident.startsWith(START_PREFIX) ? START_PREFIX : ident.startsWith(NUDGE_PREFIX) ? NUDGE_PREFIX : null;
+      if (!prefix) continue;
+      const id = ident.slice(prefix.length);
+      if (!wanted.has(id)) await Notifications.cancelScheduledNotificationAsync(ident);
+      else have.add(id);
+    }
+
+    for (const [id, { session, startsAt }] of wanted) {
+      // (Re)schedule: same identifiers replace the old ones, so a changed time is picked up
+      if (startsAt.getTime() > now) await scheduleFor(session, startsAt);
+      else if (!have.has(id)) {
+        // Started a moment ago and the app only now learned of it: just the nudge
+        await Notifications.scheduleNotificationAsync({
+          identifier: NUDGE_PREFIX + id,
+          content: {
+            title: '⏰ Your session has started',
+            body: `${session.title}: your clock is ticking — start your session now.`,
+            sound: true,
+            data: { type: 'session_start', sessionId: id },
+          },
+          trigger: startTrigger(new Date(Math.max(now + 5_000, startsAt.getTime() + NUDGE_AFTER_MS))),
+        });
+      }
+    }
+  } catch (err) {
+    console.warn('[sessionReminders] Could not schedule reminders:', err);
+  }
+}
+
+/** Just accepted / checked in: schedule this session's reminders right away. */
+export async function scheduleSessionReminders(session: DbSession | null | undefined): Promise<void> {
+  try {
+    if (!session || !/^\d+$/.test(String(session.id))) return;
+    const { phase, startsAt } = getCheckInPhase(session);
+    if (phase === 'ended' || !startsAt || startsAt.getTime() <= Date.now()) return;
+    if (!(await prepareSessionNotifications())) return;
+    await scheduleFor(session, startsAt);
+  } catch (err) {
+    console.warn('[sessionReminders] Could not schedule reminders:', err);
+  }
+}
+
+/** The athlete started (or withdrew from) the session: no more reminders for it. */
+export async function cancelSessionReminders(sessionId: string | number | null | undefined): Promise<void> {
+  if (sessionId == null) return;
+  const id = String(sessionId);
+  await Notifications.cancelScheduledNotificationAsync(START_PREFIX + id).catch(() => undefined);
+  await Notifications.cancelScheduledNotificationAsync(NUDGE_PREFIX + id).catch(() => undefined);
+  // Already showing? Take it away too
+  try {
+    const shown = await Notifications.getPresentedNotificationsAsync();
+    for (const n of shown) {
+      const d = n.request.content.data as { type?: string; sessionId?: string } | undefined;
+      if (d?.type === 'session_start' && d.sessionId === id) {
+        await Notifications.dismissNotificationAsync(n.request.identifier);
+      }
+    }
+  } catch {}
+}

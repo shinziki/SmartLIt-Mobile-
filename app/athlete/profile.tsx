@@ -459,6 +459,7 @@ export default function ProfileScreen() {
                   initials={initials}
                   photoUrl={photoUrl}
                   onChange={setPhotoUrl}
+                  athlete={{ id: athleteId, name: athleteName }}
                 />
                 <View style={styles.profileTextGroup}>
                   <Text

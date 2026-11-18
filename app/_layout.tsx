@@ -1,15 +1,24 @@
 import { ThemeProvider } from '@react-navigation/native';
 import { Stack } from 'expo-router';
+import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import { PaperProvider } from 'react-native-paper';
 import 'react-native-reanimated';
 
+import FaceCheckModal from '@/components/FaceCheckModal';
 import { CombinedDarkTheme, CombinedLightTheme } from '@/constants/theme';
 import { ThemePreferenceProvider, useThemePreference } from '@/lib/themePreference';
 import { startProgressSync } from '@/lib/progressSync';
 import { flushOfflineQueue } from '@/lib/sessionService';
 import { useEffect } from 'react';
 import { AppState } from 'react-native';
+
+// Keep the launch screen (app icon on dark) up briefly so it is seen on every start,
+// instead of flashing past; hidden from RootLayout below
+const SPLASH_MIN_MS = 1200;
+const launchedAt = Date.now();
+SplashScreen.preventAutoHideAsync().catch(() => undefined);
+SplashScreen.setOptions({ duration: 300, fade: true });
 
 export const unstable_settings = {
   initialRouteName: 'index',
@@ -35,12 +44,21 @@ function ThemedApp() {
           <Stack.Screen name="coach" />
         </Stack>
         <StatusBar style="auto" />
+        <FaceCheckModal />
       </ThemeProvider>
     </PaperProvider>
   );
 }
 
 export default function RootLayout() {
+  useEffect(() => {
+    const t = setTimeout(
+      () => SplashScreen.hideAsync().catch(() => undefined),
+      Math.max(0, SPLASH_MIN_MS - (Date.now() - launchedAt))
+    );
+    return () => clearTimeout(t);
+  }, []);
+
   // Offline-first: push queued check-ins / metrics whenever connectivity may have returned.
   useEffect(() => {
     const sync = () => {

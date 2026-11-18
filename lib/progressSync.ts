@@ -11,11 +11,12 @@ import { LiveTrackingState, trackingService } from './trackingService';
  * snapshot is sent by trackingService.stopTracking().
  */
 
-const HEARTBEAT_MS = 60_000;
+// Every 30 s while training (heart rate etc.), and immediately on any change below
+const HEARTBEAT_MS = 30_000;
 
 function snapshotKey(s: LiveTrackingState): string {
   // A boundary change (e.g. athlete walked outside) is sent immediately for the coach
-  return `${s.sessionId}|${s.startedAt}|${s.completedDrills.length}|${s.currentDrillIndex}|${s.boundaryStatus}`;
+  return `${s.sessionId}|${s.startedAt}|${s.completedDrills.length}|${s.currentDrillIndex}|${s.boundaryStatus}|${s.verifyStatus}|${s.verifyFails}|${s.isWatchOnWrist}|${s.isWatchConnected}|${s.isPaused}|${s.watchLocked}|${s.supervision}|${s.supervisionRequestedAt}`;
 }
 
 function canSync(s: LiveTrackingState): s is LiveTrackingState & { athleteId: number } {
@@ -39,6 +40,20 @@ function send(s: LiveTrackingState & { athleteId: number }) {
     recordedAt: new Date().toISOString(),
     boundaryStatus: s.boundaryStatus,
     boundaryMeters: s.boundaryMeters,
+    ...(s.verifyStatus
+      ? { verifyStatus: s.verifyStatus, verifyReason: s.verifyReason, verifyFails: s.verifyFails }
+      : {}),
+    // Taken off again: the coach confirms the wearer (supabase_supervision.sql)
+    ...(s.supervision
+      ? { supervision: { status: s.supervision, requestedAt: s.supervisionRequestedAt } }
+      : {}),
+    // What the coach's live monitor shows (watch taken off = locked, not counting)
+    live: {
+      onWrist: s.isWatchOnWrist && !s.watchLocked,
+      heartRate: s.isWatchOnWrist && s.heartRate > 30 ? Math.round(s.heartRate) : null,
+      watchConnected: s.isWatchConnected,
+      paused: s.isPaused,
+    },
   }).catch(() => undefined);
 }
 

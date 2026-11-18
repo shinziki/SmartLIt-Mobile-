@@ -29,16 +29,25 @@ import {
   pingWatch,
   PingWatchResult,
   sendStartSessionToWatch,
+  sendWearerIdentityToWatch,
   subscribeWatchLink,
   WatchLinkStatus,
 } from '@/lib/ble-manager';
 import { DbSession, formatCountdown, getSessionStartGate } from '@/lib/sessionService';
+import { cancelSessionReminders } from '@/lib/sessionReminders';
 import { trackingService } from '@/lib/trackingService';
 import { useNow } from '@/lib/useNow';
+import {
+  authenticateOwner,
+  rememberVerifiedForSession,
+  sessionVerifyKey,
+  verifyWearer,
+  wasVerifiedForSession,
+} from '@/lib/wearerVerification';
 
 type SessionSchedule =
   | (Pick<DbSession, 'date' | 'startTime' | 'endTime'> &
-      Partial<Pick<DbSession, 'venueName' | 'locationType'>>)
+      Partial<Pick<DbSession, 'id' | 'venueName' | 'locationType'>>)
   | null
   | undefined;
 
@@ -222,6 +231,34 @@ export default function WatchReadinessModal({
     // Checked in early: tracking only starts at the scheduled time
     if (!getSessionStartGate(schedule).canStart) return;
     setStartingSession(true);
+    setPingError(null);
+
+    // The athlete proves it's them once per session: the face check at check-in counts
+    // here too (and when Start is pressed again after an error), so no second check
+    const verifyKey = sessionVerifyKey(schedule);
+    if (!(await wasVerifiedForSession(verifyKey))) {
+      // Not verified yet (e.g. no check-in on this phone): phone next to the watch + face check
+      setStatusMsg('Verifying it’s you wearing the watch…');
+      let verified = deviceLink?.watch_node_id
+        ? await verifyWearer({
+            watchNodeId: deviceLink.watch_node_id,
+            promptMessage: 'Verify it’s you before starting',
+          })
+        : await authenticateOwner('Verify it’s you before starting');
+      // Watch not reachable: the face check alone is still required
+      if (!verified.ok && verified.reason === 'watch_not_connected') {
+        verified = await authenticateOwner('Verify it’s you before starting');
+      }
+      setStatusMsg(null);
+      if (!verified.ok) {
+        setPingError(verified.message);
+        setStartingSession(false);
+        return;
+      }
+      await rememberVerifiedForSession(verifyKey);
+    }
+    // Starting now: no "start your session" reminders for it any more
+    cancelSessionReminders(schedule?.id).catch(() => undefined);
     // New id per run: the phone ignores watch packets that don't carry it
     const sid = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     try {
@@ -237,6 +274,11 @@ export default function WatchReadinessModal({
           date: schedule?.date,
           startTime: schedule?.startTime,
         });
+        // Name and jersey on the watch screen, so the coach can see whose watch it is
+        await sendWearerIdentityToWatch(
+          { name: athleteName || 'Athlete', jersey: jerseyNumber ?? null },
+          deviceLink.watch_node_id
+        );
       }
     } catch (err) {
       console.warn('Could not send live start session signal to watch:', err);
@@ -255,6 +297,7 @@ export default function WatchReadinessModal({
         deviceLink?.watch_name || 'Wear OS Watch',
         sid
       );
+      trackingService.setVerifyStatus('verified', null);
       setStartingSession(false);
       onDismiss();
       router.push('/athlete/live-tracking' as any);

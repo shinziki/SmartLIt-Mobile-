@@ -1,7 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import Constants from 'expo-constants';
 import * as Notifications from 'expo-notifications';
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 
 import { getCurrentAthleteRecord } from './sessionService';
 import { prepareSessionNotifications } from './sessionNotifications';
@@ -17,9 +17,46 @@ const SAVED_TOKEN_KEY = '@smartathlete_push_token_v1';
 
 export type PushRegistration = 'registered' | 'no-permission' | 'unavailable' | 'failed';
 
+export interface PushStatus {
+  status: PushRegistration | 'unknown';
+  /** Why it isn't registered (for the athlete's banner / developer logs) */
+  detail: string | null;
+}
+
+let pushStatus: PushStatus = { status: 'unknown', detail: null };
+const statusListeners = new Set<(s: PushStatus) => void>();
+
+function setPushStatus(status: PushRegistration, detail: string | null = null): PushRegistration {
+  pushStatus = { status, detail };
+  statusListeners.forEach((l) => l(pushStatus));
+  return status;
+}
+
+/** Whether this phone can receive "new session" pushes while the app is closed. */
+export function subscribePushStatus(l: (s: PushStatus) => void): () => void {
+  statusListeners.add(l);
+  l(pushStatus);
+  return () => {
+    statusListeners.delete(l);
+  };
+}
+
+let registering: Promise<PushRegistration> | null = null;
+
 /** Registers this phone for the signed-in athlete. Safe to call on every app start. */
-export async function registerForPushNotifications(): Promise<PushRegistration> {
-  if (!(await prepareSessionNotifications())) return 'no-permission';
+export function registerForPushNotifications(): Promise<PushRegistration> {
+  if (!registering) {
+    registering = doRegister().finally(() => {
+      registering = null;
+    });
+  }
+  return registering;
+}
+
+async function doRegister(): Promise<PushRegistration> {
+  if (!(await prepareSessionNotifications())) {
+    return setPushStatus('no-permission', 'Notifications are turned off for SmartAthlete on this phone.');
+  }
 
   let token: string;
   try {
@@ -27,13 +64,19 @@ export async function registerForPushNotifications(): Promise<PushRegistration> 
       Constants.expoConfig?.extra?.eas?.projectId ?? Constants.easConfig?.projectId;
     token = (await Notifications.getExpoPushTokenAsync({ projectId })).data;
   } catch (err: any) {
-    // Typically: Firebase (google-services.json / FCM key) not set up for this build
-    console.warn('[push] Could not get a push token:', err?.message);
-    return 'unavailable';
+    // Android: Firebase isn't set up for this build (google-services.json missing, see
+    // app.config.js). Expo Go on Android can't receive pushes at all (use a dev build).
+    const msg = String(err?.message ?? err);
+    console.error(
+      '[push] No push token, so this phone gets no notifications while the app is closed:',
+      msg,
+      /firebase|FCM|google/i.test(msg) ? '→ Add google-services.json and rebuild (see app.config.js).' : ''
+    );
+    return setPushStatus('unavailable', msg);
   }
 
   const athlete = await getCurrentAthleteRecord();
-  if (!athlete) return 'failed';
+  if (!athlete) return setPushStatus('failed', 'Athlete account not found (offline?).');
 
   const { error } = await supabase.rpc('register_push_token', {
     p_token: token,
@@ -42,12 +85,33 @@ export async function registerForPushNotifications(): Promise<PushRegistration> 
   });
   if (error) {
     console.warn('[push] Could not save the push token:', error.message);
-    return 'failed';
+    return setPushStatus('failed', error.message);
   }
   try {
     await AsyncStorage.setItem(SAVED_TOKEN_KEY, token);
   } catch {}
-  return 'registered';
+  return setPushStatus('registered');
+}
+
+/**
+ * Keeps this phone registered: when the push service gives it a new token, and whenever
+ * the app comes back to the foreground while it isn't registered yet (offline at start,
+ * or notifications were just turned on in settings). Returns a stop function.
+ */
+export function keepPushRegistered(): () => void {
+  registerForPushNotifications().catch(() => undefined);
+  const tokenSub = Notifications.addPushTokenListener(() => {
+    registerForPushNotifications().catch(() => undefined);
+  });
+  const appSub = AppState.addEventListener('change', (state) => {
+    if (state === 'active' && pushStatus.status !== 'registered') {
+      registerForPushNotifications().catch(() => undefined);
+    }
+  });
+  return () => {
+    tokenSub.remove();
+    appSub.remove();
+  };
 }
 
 /** Stops pushes to this phone (call before signing out). Best effort. */
@@ -69,7 +133,12 @@ const PENDING_ROUTE_MS = 10_000;
 
 function routeFor(response: Notifications.NotificationResponse | null): string | null {
   const data = response?.notification.request.content.data as { type?: string } | undefined;
-  return data?.type === 'new_session' ? '/athlete/check-in' : null;
+  if (data?.type === 'new_session') return '/athlete/check-in';
+  // "Your session is starting" reminder (scheduled on the phone, see sessionReminders.ts)
+  if (data?.type === 'session_start') return '/athlete/check-in';
+  // Coach live alerts (started / finished / left venue / unverified): the live monitor
+  if (data?.type === 'coach_live') return '/coach/home';
+  return null;
 }
 
 /**

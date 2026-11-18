@@ -5,6 +5,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import { supabase } from '@/lib/supabase';
 import { lookupActiveDeviceLink } from '@/lib/deviceLink';
+import { hasConsented } from '@/lib/privacyConsent';
 import { consumeNotificationRoute } from '@/lib/pushNotifications';
 
 export default function DeviceCheckScreen() {
@@ -30,7 +31,14 @@ export default function DeviceCheckScreen() {
           return;
         }
 
-        // 2. Query Supabase for active smartwatch link
+        // 2. Privacy & data consent comes first (new athletes, or when the notice changed)
+        if (!(await hasConsented(user.id))) {
+          if (!cancelled) router.replace('/athlete/privacy-consent' as any);
+          return;
+        }
+        if (cancelled) return;
+
+        // 3. Query Supabase for active smartwatch link
         const { link, failed } = await lookupActiveDeviceLink(user.id);
 
         if (cancelled) return;

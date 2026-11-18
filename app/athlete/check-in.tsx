@@ -48,8 +48,10 @@ import {
   formatCountdown,
   getSessionStartGate,
 } from '@/lib/sessionService';
-import { notifySessionEvent } from '@/lib/sessionNotifications';
+import { scheduleSessionReminders } from '@/lib/sessionReminders';
 import { useNow } from '@/lib/useNow';
+import { prefetchProfileFace } from '@/lib/faceMatch';
+import { authenticateOwner, rememberVerifiedForSession, sessionVerifyKey } from '@/lib/wearerVerification';
 
 /** Reject GPS fixes less accurate than this (meters) when verifying attendance. */
 const MAX_ACCEPTABLE_ACCURACY_M = 100;
@@ -358,6 +360,11 @@ export default function CheckInScreen() {
   const [myPos, setMyPos] = useState<{ latitude: number; longitude: number } | null>(null);
   const [locStatus, setLocStatus] = useState<'checking' | 'denied' | 'ok'>('checking');
   const autoAttemptedFor = useRef<string | null>(null);
+
+  // Prepare the profile picture for face checks while online (they also work offline later)
+  useEffect(() => {
+    prefetchProfileFace();
+  }, []);
   const checkInRef = useRef<(auto: boolean) => Promise<void>>(async () => {});
 
   const venueLat = upcomingSession?.latitude;
@@ -394,11 +401,9 @@ export default function CheckInScreen() {
     const wasLocked = startWasLockedRef.current;
     startWasLockedRef.current = locked;
     if (wasLocked === true && !locked && startGate.reason === 'ok' && checkedIn) {
+      // The notification itself is scheduled ahead (sessionReminders.ts), so it also
+      // comes with the app closed; here just buzz while the screen is open
       Vibration.vibrate([0, 400, 200, 400]);
-      notifySessionEvent(
-        'Session is starting ▶',
-        `${upcomingSession?.title ?? 'Your session'} has started. Open SmartAthlete and tap Start Session.`
-      );
     }
   }, [startGate.canStart, startGate.reason, checkedIn, upcomingSession?.title]);
   const windowPhase = windowInfo?.phase ?? 'not_open';
@@ -517,6 +522,17 @@ export default function CheckInScreen() {
       return;
     }
 
+    // Only the athlete can check themselves in: face check against their profile picture
+    // (the phone is already confirmed to be inside the venue area above)
+    const owner = await authenticateOwner('Verify it’s you to check in');
+    if (!owner.ok) {
+      // Auto check-in: stay quiet; the Check In button is still there to try again
+      if (!auto) Alert.alert('Check-in Not Verified', owner.message);
+      return;
+    }
+    // This face check also covers starting the session (no second check at Start)
+    await rememberVerifiedForSession(sessionVerifyKey(upcomingSession));
+
     setAccepting(true);
     try {
       const res = await acceptSession(
@@ -533,6 +549,8 @@ export default function CheckInScreen() {
 
       if (res.success && res.session) {
         setUpcomingSession(res.session);
+        // "Your session is starting" reminder at the start time, even with the app closed
+        scheduleSessionReminders(res.session).catch(() => undefined);
 
         // Refresh device link
         if (athleteRecord.userId) {

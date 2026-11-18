@@ -98,6 +98,32 @@ export interface LiveTrackingState {
   boundaryStatus: BoundaryStatus | null;
   boundaryMeters: number | null;
 
+  /** Wearer verification (see wearerVerification.ts); null before the first check */
+  verifyStatus: 'verified' | 'checking' | 'unverified' | null;
+  verifyReason: string | null;
+  /** Checks failed or timed out this session */
+  verifyFails: number;
+  /** The watch is locked until the athlete verifies on this phone */
+  watchLocked: boolean;
+  watchLockWhy: 'off_wrist' | 'check' | null;
+  /** Brief removals from the wrist the watch reported this session (too short to lock) */
+  watchBlips: number;
+  /** Heart-rate continuity breaks the watch reported this session (watch handed over?) */
+  watchHrAnomalies: number;
+  /** Jump-like movements the watch didn't count this session (heart rate didn't back them up) */
+  watchJumpsRejected: number;
+  /** Times the watch was taken off (locked) this session */
+  watchRemovals: number;
+  /** The current lock was already counted in watchRemovals (survives an app restart) */
+  watchLockCounted: boolean;
+  /**
+   * Coach supervision: from the second removal on, the coach must confirm the athlete is
+   * the one wearing the watch (see wearerVerification.ts). null = not supervised.
+   */
+  supervision: 'pending' | 'approved' | 'rejected' | null;
+  /** When the current coach confirmation was asked for (ties the coach's answer to it) */
+  supervisionRequestedAt: string | null;
+
   // Regime-specific segmented drill tracking
   drills: SessionDrill[];
   currentDrillIndex: number;
@@ -191,6 +217,18 @@ const DEFAULT_STATE: LiveTrackingState = {
   pendingWatchRecords: [],
   boundaryStatus: null,
   boundaryMeters: null,
+  verifyStatus: null,
+  verifyReason: null,
+  verifyFails: 0,
+  watchLocked: false,
+  watchLockWhy: null,
+  watchBlips: 0,
+  watchHrAnomalies: 0,
+  watchJumpsRejected: 0,
+  watchRemovals: 0,
+  watchLockCounted: false,
+  supervision: null,
+  supervisionRequestedAt: null,
 
   drills: [],
   currentDrillIndex: 0,
@@ -258,9 +296,6 @@ class TrackingService {
   private drillStartHr: number = 0;
   private drillHrStats = new HrStats();
 
-  // When true, jumps come from the phone accelerometer instead of the watch
-  private phoneJumpDetection: boolean = false;
-
   // True once the watch streams its own accelerometer PlayerLoad
   private hasWatchLoad: boolean = false;
 
@@ -278,8 +313,11 @@ class TrackingService {
     return Math.round(load * 10) / 10;
   }
 
+  /** Resolves once a run saved before the app closed has been restored (or there was none). */
+  public readonly restored: Promise<void>;
+
   constructor() {
-    this.restoreFromStorage();
+    this.restored = this.restoreFromStorage();
   }
 
   private async restoreFromStorage() {
@@ -455,8 +493,8 @@ class TrackingService {
       durationFormatted: `${Math.floor(totalSeconds / 60)}m ${totalSeconds % 60}s`,
       steps: rec.steps,
       meters: Math.round(rec.meters * 10) / 10,
-      // Phone-detected jumps (when on) are more reliable than the wrist's
-      jumps: this.phoneJumpDetection ? Math.max(drill.jumps, rec.jumps) : rec.jumps,
+      // Jumps come only from the watch (it checks each one is a real jump)
+      jumps: rec.jumps,
       reps: rec.reps,
       playerLoadAU: Math.round(rec.load * 10) / 10,
       avgHeartRate: rec.avgHeartRate > 30 ? rec.avgHeartRate : drill.avgHeartRate,
@@ -472,6 +510,44 @@ class TrackingService {
     if (!this.state.isActive || this.state.endReason) return;
     this.state.endReason = reason;
     this.schedulePersist();
+  }
+
+  /** Result of a wearer check (verified at start, waiting, or unverified for the coach). */
+  public setVerifyStatus(
+    status: 'verified' | 'checking' | 'unverified',
+    reason: string | null,
+    opts: { failed?: boolean } = {}
+  ) {
+    if (!this.state.isActive) return;
+    const fails = this.state.verifyFails + (opts.failed ? 1 : 0);
+    if (this.state.verifyStatus === status && this.state.verifyReason === reason && fails === this.state.verifyFails) return;
+    this.state.verifyStatus = status;
+    this.state.verifyReason = reason;
+    this.state.verifyFails = fails;
+    this.schedulePersist();
+    this.notify();
+  }
+
+  /** The watch was taken off again; returns how many times this session. */
+  public noteWatchRemoval(): number {
+    if (!this.state.isActive) return 0;
+    if (this.state.watchLockCounted) return this.state.watchRemovals;
+    this.state.watchLockCounted = true;
+    this.state.watchRemovals += 1;
+    this.schedulePersist();
+    this.notify();
+    return this.state.watchRemovals;
+  }
+
+  /** Coach supervision state (pending: asked at `requestedAt`; approved / rejected by the coach). */
+  public setSupervision(status: 'pending' | 'approved' | 'rejected', requestedAt?: string) {
+    if (!this.state.isActive) return;
+    const at = requestedAt ?? this.state.supervisionRequestedAt;
+    if (this.state.supervision === status && this.state.supervisionRequestedAt === at) return;
+    this.state.supervision = status;
+    this.state.supervisionRequestedAt = at;
+    this.schedulePersist();
+    this.notify();
   }
 
   public setBoundaryStatus(status: BoundaryStatus, meters: number | null) {
@@ -547,7 +623,7 @@ class TrackingService {
       const t = rec.totals;
       this.state.steps = Math.max(this.state.steps, t.steps);
       this.state.meters = Math.max(this.state.meters, t.meters);
-      if (!this.phoneJumpDetection) this.state.jumps = Math.max(this.state.jumps, t.jumps);
+      this.state.jumps = Math.max(this.state.jumps, t.jumps);
       this.state.reps = Math.max(this.state.reps, t.reps);
       this.state.playerLoadAU = Math.max(this.state.playerLoadAU, t.load);
       this.state.elapsedSeconds = Math.max(this.state.elapsedSeconds, t.secs);
@@ -740,22 +816,6 @@ class TrackingService {
     }
   }
 
-  /** Enable/disable the phone accelerometer as the authoritative jump source. */
-  public setPhoneJumpDetection(enabled: boolean) {
-    this.phoneJumpDetection = enabled;
-  }
-
-  /** Registers a single jump detected by the phone's accelerometer. */
-  public addPhoneJump() {
-    if (!this.state.isActive || this.state.isPaused || !this.phoneJumpDetection) return;
-    this.state.jumps += 1;
-    if (!this.hasWatchLoad) this.state.playerLoadAU = this.estimateLoad();
-    this.recalculateActiveDrillMetrics();
-    this.state.lastUpdatedAt = new Date().toISOString();
-    this.schedulePersist();
-    this.notify();
-  }
-
   /**
    * Updates state with physical sensor readings and clock sync from watch BLE telemetry packet.
    */
@@ -775,10 +835,30 @@ class TrackingService {
     speed?: number;
     cadence?: number;
     profile?: SensorProfile;
+    locked?: boolean;
+    lockWhy?: 'off_wrist' | 'check';
+    blips?: number;
+    hrAnomalies?: number;
+    jumpsRejected?: number;
   }) {
     if (!this.state.isActive) return;
 
     this.lastWatchUpdateTimestamp = Date.now();
+
+    if (data.locked !== undefined) {
+      this.state.watchLocked = data.locked;
+      this.state.watchLockWhy = data.locked ? data.lockWhy ?? 'check' : null;
+      if (!data.locked) this.state.watchLockCounted = false; // the next removal counts again
+    }
+    if (typeof data.blips === 'number' && data.blips > this.state.watchBlips) {
+      this.state.watchBlips = data.blips;
+    }
+    if (typeof data.hrAnomalies === 'number' && data.hrAnomalies > this.state.watchHrAnomalies) {
+      this.state.watchHrAnomalies = data.hrAnomalies;
+    }
+    if (typeof data.jumpsRejected === 'number' && data.jumpsRejected > this.state.watchJumpsRejected) {
+      this.state.watchJumpsRejected = data.jumpsRejected;
+    }
 
     const incomingHr =
       typeof data.heartRate === 'number' && !isNaN(data.heartRate)
@@ -850,7 +930,7 @@ class TrackingService {
       if (typeof data.meters === 'number' && !isNaN(data.meters)) {
         this.state.meters = data.meters;
       }
-      if (!this.phoneJumpDetection && typeof data.jumps === 'number' && !isNaN(data.jumps)) {
+      if (typeof data.jumps === 'number' && !isNaN(data.jumps)) {
         this.state.jumps = data.jumps;
       }
       if (typeof data.reps === 'number' && !isNaN(data.reps)) {
@@ -883,6 +963,20 @@ class TrackingService {
    */
   public async stopTracking(rpe?: number | null): Promise<CompletedSessionMetrics> {
     this.stopInterval();
+
+    // Wearer verification for the coach. Ending while a check is still open (e.g. the
+    // athlete took the watch off after the last drill) is not suspicious by itself: the
+    // watch counted nothing while locked. Only failed attempts during that check flag it.
+    const verify = {
+      verifyStatus:
+        this.state.verifyStatus === 'checking'
+          ? this.state.verifyReason === 'face_mismatch' || this.state.verifyReason === 'phone_far'
+            ? ('unverified' as const)
+            : ('verified' as const)
+          : this.state.verifyStatus,
+      verifyReason: this.state.verifyReason,
+      verifyFails: this.state.verifyFails,
+    };
 
     // Snapshot the last active drill if applicable
     if (this.state.drills.length > 0) {
@@ -1010,6 +1104,9 @@ class TrackingService {
         playerLoadAU: summary.playerLoadAU,
         drillBreakdown: summary.drillBreakdown,
         recordedAt: summary.completedAt,
+        verifyStatus: verify.verifyStatus,
+        verifyReason: verify.verifyReason,
+        verifyFails: verify.verifyFails,
       }).catch(() => undefined);
     }
 

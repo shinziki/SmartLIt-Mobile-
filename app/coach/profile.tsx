@@ -7,6 +7,7 @@ import { clearCoachLogin } from '@/lib/coachSession';
 import { getProfilePhotoUrl } from '@/lib/profilePhoto';
 import { getJerseyNumbersByAthlete } from '@/lib/coachService';
 import { formatDateTime, formatDuration, promptExport } from '@/lib/exportReport';
+import { getAthleteRealNames, realNameOr } from '@/lib/athleteNames';
 import { maskName } from '@/lib/privacy';
 import { clearIdentityCache, getCurrentCoachRecord, getUpcomingSessions } from '@/lib/sessionService';
 import { supabase } from '@/lib/supabase';
@@ -259,13 +260,14 @@ export default function CoachProfileScreen() {
   const handleExportTeamReport = async () => {
     setExporting(true);
     try {
-      const [metricsRes, athletesRes, jerseys] = await Promise.all([
+      const [metricsRes, athletesRes, jerseys, realNames] = await Promise.all([
         supabase
           .from('tbl_session_metrics')
           .select('*')
           .order('completed_at', { ascending: false }),
         supabase.from('tbl_athletes').select('id, firstName, lastName, username'),
         getJerseyNumbersByAthlete(),
+        getAthleteRealNames(),
       ]);
       if (metricsRes.error) throw metricsRes.error;
       const metrics = metricsRes.data ?? [];
@@ -276,8 +278,11 @@ export default function CoachProfileScreen() {
 
       const names: Record<string, string> = {};
       (athletesRes.data ?? []).forEach((a: any) => {
-        names[String(a.id)] =
-          `${a.firstName ?? ''} ${a.lastName ?? ''}`.trim() || a.username || `Athlete ${a.id}`;
+        names[String(a.id)] = realNameOr(
+          realNames,
+          a.id,
+          `${a.firstName ?? ''} ${a.lastName ?? ''}`.trim() || a.username || `Athlete ${a.id}`
+        );
       });
 
       const athleteCount = new Set(metrics.map((m: any) => m.athlete_id)).size;

@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "540256017826",
+    "project_id": "smartlite-e4a65",
+    "storage_bucket": "smartlite-e4a65.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:540256017826:android:9ab7b8dbdf15bc93eca6fb",
+        "android_client_info": {
+          "package_name": "com.anonymous.Mobile"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyD8onxkb3Mah6kxFlbPJ4S4BRyDK9gah_Q"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

@@ -1,3 +1,4 @@
+import { getAthleteRealNames, realNameOr } from './athleteNames';
 import { supabase } from './supabase';
 import { computeWorkload } from './workload';
 
@@ -96,12 +97,13 @@ export async function getTakenJerseyNumbers(): Promise<Map<string, { athleteId: 
     if (isMissingJerseyColumn(error)) return new Map();
     throw error;
   }
+  const realNames = await getAthleteRealNames();
   return new Map(
     (data ?? []).map((a: any) => [
       String(a.jersey_number),
       {
         athleteId: Number(a.id),
-        name: `${a.firstName ?? ''} ${a.lastName ?? ''}`.trim() || a.username || 'Athlete',
+        name: realNameOr(realNames, a.id, `${a.firstName ?? ''} ${a.lastName ?? ''}`.trim() || a.username || 'Athlete'),
       },
     ])
   );
@@ -148,13 +150,14 @@ export async function getTeamOverview(): Promise<TeamOverview> {
   const now = Date.now();
   const since28 = new Date(now - 29 * DAY).toISOString(); // 28 calendar days incl. today
 
-  const [athRes, metRes] = await Promise.all([
+  const [athRes, metRes, realNames] = await Promise.all([
     selectAthletes('id, firstName, lastName, username, gender'),
     supabase
       .from('tbl_session_metrics')
       .select('athlete_id, session_id, player_load_au, completed_at')
       .gte('completed_at', since28)
       .order('completed_at', { ascending: false }),
+    getAthleteRealNames(),
   ]);
 
   if (athRes.error) throw athRes.error;
@@ -179,8 +182,10 @@ export async function getTeamOverview(): Promise<TeamOverview> {
     const acute = wl.acuteTotal; // total AU in the last 7 days
     const chronic = wl.chronicTotal / 4; // average weekly AU over 28 days
     const acwr = wl.acwr; // (7-day daily avg) / (28-day daily avg)
-    const first = a.firstName ?? '';
-    const last = a.lastName ?? '';
+    // Real names for the coach; the table only has masked ones
+    const real = realNames.get(Number(a.id));
+    const first = real?.firstName || a.firstName || '';
+    const last = real?.lastName || a.lastName || '';
     const username = a.username ?? '';
     return {
       id: a.id,

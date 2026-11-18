@@ -5,8 +5,10 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { useFocusEffect } from '@react-navigation/native';
 import { useRouter } from 'expo-router';
 
+import DetailSheet, { DetailContent, DetailRow, DetailSection, TapHint } from '@/components/DetailSheet';
+import LiveMonitorCard from '@/components/coach/LiveMonitorCard';
 import { InitialsAvatar, READINESS_COLORS } from '@/components/coach/readiness';
-import { getTeamOverview, Readiness, TeamOverview } from '@/lib/coachService';
+import { AthleteSummary, getTeamOverview, Readiness, TeamOverview } from '@/lib/coachService';
 import { supabase } from '@/lib/supabase';
 import {
   DbSession,
@@ -36,9 +38,15 @@ export default function CoachHomeScreen() {
   const [checkInCount, setCheckInCount] = useState<number>(0);
   const [nextSession, setNextSession] = useState<DbSession | null>(null);
   const [overview, setOverview] = useState<TeamOverview | null>(null);
+  const [sessions, setSessions] = useState<DbSession[]>([]);
+  // The card whose details are open
+  const [detail, setDetail] = useState<DetailContent | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  // Reloads the live monitor on focus / pull to refresh
+  const [liveKey, setLiveKey] = useState(0);
 
   const loadDashboardData = useCallback(async (isRefresh = false) => {
+    setLiveKey((k) => k + 1);
     try {
       const loadCoachName = async () => {
         const coach = await getCurrentCoachRecord();
@@ -46,7 +54,7 @@ export default function CoachHomeScreen() {
       };
 
       // All dashboard sections load in parallel instead of one after another
-      const [, sessions, teamOverview] = await Promise.all([
+      const [, allSessions, teamOverview] = await Promise.all([
         loadCoachName(),
         getUpcomingSessions({ force: isRefresh }),
         getTeamOverview(),
@@ -55,12 +63,13 @@ export default function CoachHomeScreen() {
       // The overview already loads every athlete, so no separate count query
       setAthleteCount(teamOverview.athletes.length);
 
-      setSessionCount(sessions.length);
+      setSessions(allSessions);
+      setSessionCount(allSessions.length);
       setCheckInCount(
-        sessions.reduce((acc, s) => acc + (s.acceptedAthletes ? s.acceptedAthletes.length : 0), 0)
+        allSessions.reduce((acc, s) => acc + (s.acceptedAthletes ? s.acceptedAthletes.length : 0), 0)
       );
       // Same pick as getLatestUpcomingSession, without fetching the sessions twice
-      setNextSession(sessions.find((s) => !isSessionEnded(s)) ?? null);
+      setNextSession(allSessions.find((s) => !isSessionEnded(s)) ?? null);
 
       setOverview(teamOverview);
     } catch (err) {
@@ -135,6 +144,237 @@ export default function CoachHomeScreen() {
     },
   ];
 
+  // ─── Card details ───
+  const athletes = overview?.athletes ?? [];
+  const openAthlete = (a: AthleteSummary) => () => {
+    setDetail(null);
+    router.push({
+      pathname: '/coach/athlete-detail',
+      params: { id: String(a.id), name: a.fullName, jersey: a.jerseyNumber ?? '' },
+    } as any);
+  };
+  const who = (a: AthleteSummary) => `${a.jerseyNumber ? `#${a.jerseyNumber} ` : ''}${a.fullName}`;
+  const READINESS_LABEL: Record<Readiness, string> = {
+    ready: 'Ready',
+    moderate: 'Moderate',
+    watch: 'Watch',
+    nodata: 'No data yet',
+  };
+  const athleteRow = (a: AthleteSummary, value: string, sub?: string): DetailRow => ({
+    label: who(a),
+    sub,
+    value,
+    color: READINESS_COLORS[a.readiness]?.fg,
+    onPress: openAthlete(a),
+  });
+  const sessionRow = (sess: DbSession): DetailRow => ({
+    label: sess.title,
+    sub: `${sess.date} · ${sess.startTime}–${sess.endTime} · ${
+      sess.locationType === 'at_home' ? 'At home' : sess.venueName || 'Venue'
+    }`,
+    value: `${sess.acceptedAthletes.length} in`,
+    icon: isSessionEnded(sess) ? 'calendar-check' : 'calendar-clock',
+  });
+
+  const statDetail = (label: string): DetailContent => {
+    const stat = bigStats.find((b) => b.label === label)!;
+    if (label === 'ATTENDANCE') {
+      const lastWeek =
+        overview?.attendancePct != null && overview.attendanceDelta != null
+          ? overview.attendancePct - overview.attendanceDelta
+          : null;
+      const byAttendance = [...athletes].sort((a, b) => a.sessionsLast7 - b.sessionsLast7);
+      return {
+        title: 'Attendance',
+        icon: 'account-check-outline',
+        value: stat.value,
+        valueColor: stat.color,
+        caption: 'Sessions held in the last 7 days that athletes trained in',
+        sections: [
+          {
+            title: 'Compared with last week',
+            rows: [
+              { label: 'This week', value: stat.value },
+              { label: 'Last week', value: lastWeek != null ? `${lastWeek}%` : '—' },
+              { label: 'Change', value: stat.sub.replace(' vs last wk', ''), color: stat.color },
+            ],
+          },
+          {
+            title: 'Sessions per athlete (7 days)',
+            rows: byAttendance.map((a) =>
+              athleteRow(a, String(a.sessionsLast7), a.sessionsLast7 === 0 ? 'No sessions this week' : undefined)
+            ),
+            empty: 'No athletes yet.',
+          },
+        ],
+      };
+    }
+    if (label === 'AVG LOAD') {
+      const byLoad = [...athletes].sort((a, b) => b.acuteLoad - a.acuteLoad);
+      return {
+        title: 'Average session load',
+        icon: 'weight-lifter',
+        value: stat.value,
+        caption: 'Average Player Load per completed session this week',
+        sections: [
+          { title: 'Compared with last week', rows: [{ label: 'Change', value: stat.sub.replace(' vs last wk', ''), color: stat.color }] },
+          {
+            title: 'Load this week (AU)',
+            rows: byLoad.map((a) =>
+              athleteRow(a, `${a.acuteLoad}`, `Last session ${a.lastLoadAu ?? '—'} AU · weekly avg ${a.chronicLoad} AU`)
+            ),
+            empty: 'No athletes yet.',
+          },
+          { title: 'About', text: 'Player Load (AU) = session RPE × minutes. A sudden rise compared with an athlete’s usual week raises injury risk.' },
+        ],
+      };
+    }
+    if (label === 'ACWR') {
+      const byAcwr = [...athletes].sort((a, b) => (b.acwr ?? -1) - (a.acwr ?? -1));
+      return {
+        title: 'Team workload ratio (ACWR)',
+        icon: 'chart-bell-curve',
+        value: stat.value,
+        valueColor: stat.color,
+        caption: stat.sub,
+        sections: [
+          {
+            title: 'Per athlete',
+            rows: byAcwr.map((a) =>
+              athleteRow(a, a.acwr != null ? a.acwr.toFixed(2) : '—', READINESS_LABEL[a.readiness])
+            ),
+            empty: 'No athletes yet.',
+          },
+          {
+            title: 'Zones',
+            rows: [
+              { label: 'Below 0.80', sub: 'Undertraining', value: 'Moderate', color: '#FBBF24' },
+              { label: '0.80 – 1.30', sub: 'Optimal loading', value: 'Ready', color: '#34D399' },
+              { label: '1.30 – 1.50', sub: 'Elevated', value: 'Moderate', color: '#FBBF24' },
+              { label: 'Above 1.50', sub: 'High injury risk', value: 'Watch', color: '#F87171' },
+            ],
+            text: 'ACWR = last 7 days’ load ÷ the 28-day average. The team value is the average of athletes with enough history.',
+          },
+        ],
+      };
+    }
+    // FLAGGED
+    return {
+      title: 'Flagged athletes',
+      icon: 'alert-outline',
+      value: stat.value,
+      valueColor: stat.color,
+      caption: stat.sub === 'All clear' ? 'No athlete is in the high-risk zone' : 'ACWR above 1.50: high injury risk',
+      sections: [
+        {
+          title: 'Athletes',
+          rows: (overview?.flagged ?? []).map((a) =>
+            athleteRow(a, a.acwr != null ? a.acwr.toFixed(2) : '—', `${a.acuteLoad} AU this week · avg ${a.chronicLoad} AU/wk`)
+          ),
+          empty: 'All clear.',
+        },
+        { title: 'What to do', text: 'Consider a lighter session or extra rest for flagged athletes until their ratio comes back under 1.30.' },
+      ],
+    };
+  };
+
+  const readinessDetail = (): DetailContent => ({
+    title: 'Team readiness',
+    icon: 'heart-pulse',
+    value: `${counts?.ready ?? 0}/${total}`,
+    caption: 'athletes ready to train',
+    sections: (['watch', 'moderate', 'ready', 'nodata'] as Readiness[]).map((k): DetailSection => ({
+      title: `${READINESS_LABEL[k]} (${athletes.filter((a) => a.readiness === k).length})`,
+      rows: athletes
+        .filter((a) => a.readiness === k)
+        .map((a) => athleteRow(a, a.acwr != null ? `ACWR ${a.acwr.toFixed(2)}` : '—')),
+      empty: 'None',
+    })).concat([{ title: 'Note', text: 'Coaching decision-support estimates only — not medical assessments.' }]),
+  });
+
+  const overviewDetail = (kind: 'athletes' | 'sessions' | 'checkins'): DetailContent => {
+    if (kind === 'athletes') {
+      return {
+        title: 'Athletes',
+        icon: 'account-group',
+        value: String(athleteCount),
+        caption: 'on your team',
+        sections: [
+          {
+            title: 'Roster',
+            rows: [...athletes]
+              .sort((a, b) => a.fullName.localeCompare(b.fullName))
+              .map((a) => athleteRow(a, READINESS_LABEL[a.readiness], a.gender || undefined)),
+            empty: 'No athletes have registered yet.',
+          },
+        ],
+        action: { label: 'Open Athletes', icon: 'account-group', onPress: () => router.push('/coach/athletes' as any) },
+      };
+    }
+    const upcoming = sessions.filter((x) => !isSessionEnded(x));
+    const past = sessions.filter((x) => isSessionEnded(x));
+    if (kind === 'sessions') {
+      return {
+        title: 'Sessions',
+        icon: 'calendar-check',
+        value: String(sessionCount),
+        caption: `${upcoming.length} upcoming · ${past.length} finished`,
+        sections: [
+          { title: 'Upcoming', rows: upcoming.map(sessionRow), empty: 'Nothing scheduled.' },
+          { title: 'Finished', rows: past.slice(0, 10).map(sessionRow), empty: 'None yet.' },
+        ],
+        action: { label: 'Open Sessions', icon: 'calendar', onPress: () => router.push('/coach/sessions' as any) },
+      };
+    }
+    return {
+      title: 'Check-ins',
+      icon: 'clipboard-check-outline',
+      value: String(checkInCount),
+      caption: 'athletes accepted / checked in across sessions',
+      sections: sessions.slice(0, 8).map((x) => ({
+        title: `${x.title} · ${x.date}`,
+        rows: x.acceptedAthletes.map((a) => ({
+          label: a.athleteName,
+          sub: a.acceptedAt ? `at ${new Date(a.acceptedAt).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}` : undefined,
+          value: a.status === 'absent' ? 'Absent' : a.status === 'late' ? 'Late' : 'In',
+          color: a.status === 'absent' ? '#F87171' : a.status === 'late' ? '#FBBF24' : '#34D399',
+        })),
+        empty: 'No one yet.',
+      })),
+      action: { label: 'Open Sessions', icon: 'calendar', onPress: () => router.push('/coach/sessions' as any) },
+    };
+  };
+
+  const nextSessionDetail = (sess: DbSession): DetailContent => ({
+    title: sess.title,
+    icon: sess.locationType === 'at_home' ? 'home' : 'map-marker',
+    caption: `${sess.date} · ${sess.startTime}–${sess.endTime}`,
+    sections: [
+      {
+        title: 'Details',
+        rows: [
+          { label: 'Location', value: sess.locationType === 'at_home' ? 'At home' : sess.venueName || 'Venue', icon: 'map-marker-outline' },
+          { label: 'Type', value: String(sess.sessionType ?? '—'), icon: 'tag-outline' },
+          { label: 'Planned', value: `${sess.drills.length} drills · ${sess.totalDurationMinutes} min`, icon: 'clock-outline' },
+          ...(sess.geofenceRadius && sess.locationType !== 'at_home'
+            ? [{ label: 'Venue area', value: `${sess.geofenceRadius} m radius`, icon: 'map-marker-radius-outline' }]
+            : []),
+        ],
+      },
+      {
+        title: `Drills (${sess.drills.length})`,
+        rows: sess.drills.map((d, i) => ({ label: `${i + 1}. ${d.name}`, sub: String(d.category ?? ''), value: `${d.durationMinutes} min` })),
+        empty: 'No drills added.',
+      },
+      {
+        title: `Accepted (${sess.acceptedAthletes.length})`,
+        rows: sess.acceptedAthletes.map((a) => ({ label: a.athleteName, icon: 'account-check-outline', color: '#2E7D32' })),
+        empty: 'No one has accepted yet.',
+      },
+    ],
+    action: { label: 'Open in Sessions', icon: 'calendar', onPress: () => router.push('/coach/sessions' as any) },
+  });
+
   return (
     <SafeAreaView style={[styles.safeArea, { backgroundColor: theme.colors.background }]}>
       <ScrollView
@@ -174,11 +414,22 @@ export default function CoachHomeScreen() {
           />
         </View>
 
+        {/* ─── Live monitor: who is present and training right now ─── */}
+        <View style={{ marginBottom: 16 }}>
+          <LiveMonitorCard teamSize={overview?.athletes.length} refreshKey={liveKey} />
+        </View>
+
         {/* ─── Team Stat Grid ─── */}
         <View style={styles.grid}>
           {bigStats.map((s) => (
-            <Surface
+            <Pressable
               key={s.label}
+              style={({ pressed }) => [styles.gridCell, pressed && styles.pressed]}
+              onPress={() => setDetail(statDetail(s.label))}
+              accessibilityRole="button"
+              accessibilityLabel={`${s.label} details`}
+            >
+            <Surface
               style={[styles.gridCard, { backgroundColor: theme.colors.elevation.level1, borderColor: theme.colors.outlineVariant }]}
               elevation={0}
             >
@@ -191,11 +442,14 @@ export default function CoachHomeScreen() {
               <Text variant="labelSmall" style={{ color: s.color, fontWeight: '700' }}>
                 {s.sub}
               </Text>
+              <TapHint />
             </Surface>
+            </Pressable>
           ))}
         </View>
 
         {/* ─── Team Readiness ─── */}
+        <Pressable onPress={() => setDetail(readinessDetail())} style={({ pressed }) => pressed && styles.pressed} accessibilityRole="button">
         <Surface
           style={[styles.readinessCard, { backgroundColor: theme.colors.elevation.level1, borderColor: theme.colors.outlineVariant }]}
           elevation={0}
@@ -231,7 +485,9 @@ export default function CoachHomeScreen() {
           <Text variant="labelSmall" style={{ fontStyle: 'italic', color: theme.colors.outline }}>
             Coaching decision-support estimates only — not medical assessments.
           </Text>
+          <TapHint label="See athletes" />
         </Surface>
+        </Pressable>
 
         {/* ─── Needs attention ─── */}
         {(overview?.flagged.length ?? 0) > 0 && (
@@ -241,8 +497,13 @@ export default function CoachHomeScreen() {
             </Text>
             <View style={styles.grid}>
               {overview!.flagged.slice(0, 4).map((a) => (
-                <Surface
+                <Pressable
                   key={a.id}
+                  style={({ pressed }) => [styles.gridCell, pressed && styles.pressed]}
+                  onPress={openAthlete(a)}
+                  accessibilityRole="button"
+                >
+                <Surface
                   style={[styles.attentionCard, { backgroundColor: theme.colors.elevation.level1, borderColor: theme.colors.outlineVariant }]}
                   elevation={0}
                 >
@@ -253,7 +514,9 @@ export default function CoachHomeScreen() {
                   <Text variant="labelSmall" style={{ color: '#F87171', fontWeight: '700' }}>
                     ACWR {a.acwr?.toFixed(2)} · {a.acuteLoad} AU/wk
                   </Text>
+                  <TapHint label="Open" />
                 </Surface>
+                </Pressable>
               ))}
             </View>
           </>
@@ -268,6 +531,7 @@ export default function CoachHomeScreen() {
         </Text>
 
         <View style={styles.statsRow}>
+          <Pressable style={({ pressed }) => [{ flex: 1 }, pressed && styles.pressed]} onPress={() => setDetail(overviewDetail('athletes'))} accessibilityRole="button">
           <Surface style={[styles.statCard, { backgroundColor: theme.colors.elevation.level1 }]} elevation={0}>
             <Icon source="account-group" size={28} color={theme.colors.primary} />
             <Text variant="headlineSmall" style={[styles.statNumber, { color: theme.colors.onSurface }]}>
@@ -277,7 +541,9 @@ export default function CoachHomeScreen() {
               Athletes
             </Text>
           </Surface>
+          </Pressable>
 
+          <Pressable style={({ pressed }) => [{ flex: 1 }, pressed && styles.pressed]} onPress={() => setDetail(overviewDetail('sessions'))} accessibilityRole="button">
           <Surface style={[styles.statCard, { backgroundColor: theme.colors.elevation.level1 }]} elevation={0}>
             <Icon source="calendar-check" size={28} color={theme.colors.primary} />
             <Text variant="headlineSmall" style={[styles.statNumber, { color: theme.colors.onSurface }]}>
@@ -287,7 +553,9 @@ export default function CoachHomeScreen() {
               Sessions
             </Text>
           </Surface>
+          </Pressable>
 
+          <Pressable style={({ pressed }) => [{ flex: 1 }, pressed && styles.pressed]} onPress={() => setDetail(overviewDetail('checkins'))} accessibilityRole="button">
           <Surface style={[styles.statCard, { backgroundColor: theme.colors.elevation.level1 }]} elevation={0}>
             <Icon source="clipboard-check-outline" size={28} color={theme.colors.primary} />
             <Text variant="headlineSmall" style={[styles.statNumber, { color: theme.colors.onSurface }]}>
@@ -297,6 +565,7 @@ export default function CoachHomeScreen() {
               Check-ins
             </Text>
           </Surface>
+          </Pressable>
         </View>
 
         {/* ─── Upcoming Session Card ─── */}
@@ -317,7 +586,7 @@ export default function CoachHomeScreen() {
             </Card.Content>
           </Card>
         ) : (
-          <Pressable onPress={() => router.push('/coach/sessions')}>
+          <Pressable onPress={() => setDetail(nextSessionDetail(nextSession))} style={({ pressed }) => pressed && styles.pressed}>
             <Card
               mode="elevated"
               style={[
@@ -370,7 +639,7 @@ export default function CoachHomeScreen() {
                     </Text>
                   </View>
                   <Text variant="labelSmall" style={{ color: theme.colors.primary, fontWeight: '600' }}>
-                    View all sessions →
+                    Details →
                   </Text>
                 </View>
               </Card.Content>
@@ -378,6 +647,7 @@ export default function CoachHomeScreen() {
           </Pressable>
         )}
       </ScrollView>
+      <DetailSheet content={detail} onClose={() => setDetail(null)} />
     </SafeAreaView>
   );
 }
@@ -430,8 +700,14 @@ const styles = StyleSheet.create({
     gap: 12,
     marginBottom: 16,
   },
-  gridCard: {
+  gridCell: {
     width: '47.5%',
+    flexGrow: 1,
+  },
+  pressed: {
+    opacity: 0.7,
+  },
+  gridCard: {
     flexGrow: 1,
     borderRadius: 18,
     borderWidth: 1,
@@ -459,7 +735,6 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
   },
   attentionCard: {
-    width: '47.5%',
     flexGrow: 1,
     borderRadius: 18,
     borderWidth: 1,

@@ -109,3 +109,20 @@ DROP TRIGGER IF EXISTS trg_notify_new_session ON public.tbl_sessions;
 CREATE TRIGGER trg_notify_new_session
   AFTER INSERT ON public.tbl_sessions
   FOR EACH ROW EXECUTE FUNCTION public.sa_notify_new_session();
+
+-- ==============================================================================
+-- Troubleshooting: athletes get no notification when a session is created
+-- ==============================================================================
+-- 1. Is any phone registered? (empty = phones can't get a push token: on Android
+--    Firebase isn't set up for the build, see app.config.js / google-services.json)
+--      SELECT platform, athlete_id, coach_id, updated_at FROM public.tbl_push_tokens
+--      ORDER BY updated_at DESC;
+--
+-- 2. What did Expo answer when the database sent the last pushes?
+--      SELECT created, status_code, content FROM net._http_response
+--      ORDER BY created DESC LIMIT 10;
+--    "InvalidCredentials" / "Unable to retrieve the FCM server key"
+--        -> upload the Firebase (FCM V1) service account key to Expo:
+--           eas credentials  ->  Android  ->  Google Service Account  ->  FCM V1
+--    "DeviceNotRegistered" -> that phone uninstalled the app / token expired (it
+--        re-registers next time the app opens)

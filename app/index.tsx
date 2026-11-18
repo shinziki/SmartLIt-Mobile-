@@ -5,6 +5,7 @@ import { ActivityIndicator, Avatar, Button, Text, useTheme } from 'react-native-
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { supabase } from '@/lib/supabase';
 import { getSavedCoachEmail } from '@/lib/coachSession';
+import { coachEntryRoute } from '@/lib/privacyConsent';
 import { findAccountByEmail } from '@/lib/accountLookup';
 import { getSignedInRole, hasStoredAuthSession, saveSignedInRole } from '@/lib/authRole';
 
@@ -28,8 +29,9 @@ export default function WelcomeScreen() {
       const savedRole = await getSignedInRole();
       const savedCoach = await getSavedCoachEmail();
       const offlineRole = savedRole ?? (savedCoach ? 'coach' : 'athlete');
-      const go = (role: 'athlete' | 'coach') =>
-        router.replace((role === 'athlete' ? '/athlete/device-check' : '/coach/home') as any);
+      // Coaches see the privacy notice first until they agree (athletes: in device-check)
+      const go = async (role: 'athlete' | 'coach') =>
+        router.replace((role === 'athlete' ? '/athlete/device-check' : await coachEntryRoute()) as any);
 
       try {
         // Persisted Supabase session (time-limited: a stuck token refresh must not hang start-up)

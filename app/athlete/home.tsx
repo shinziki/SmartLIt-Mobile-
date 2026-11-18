@@ -1,10 +1,13 @@
 import AcwrLegend, { AcwrPill } from '@/components/AcwrLegend';
+import DetailSheet, { DetailContent, DetailRow, TapHint } from '@/components/DetailSheet';
 import { getCategoryConfig } from '@/components/DrillsEditor';
+import PushStatusBanner from '@/components/PushStatusBanner';
 import ReadinessRing from '@/components/ReadinessRing';
 import WatchReadinessModal, { WatchTrackingCard } from '@/components/WatchReadinessModal';
 import { getJerseyNumbersByAthlete } from '@/lib/coachService';
 import { DeviceLink, getActiveDeviceLink } from '@/lib/deviceLink';
 import { getProfilePhotoUrl } from '@/lib/profilePhoto';
+import { cancelSessionReminders, scheduleSessionReminders, syncSessionReminders } from '@/lib/sessionReminders';
 import {
   DbSession,
   SessionMetricRecord,
@@ -20,7 +23,7 @@ import {
   compareSessionsBySchedule,
   getLocalFinishedSessionIds,
 } from '@/lib/sessionService';
-import { computeWorkload, getReadinessColor } from '@/lib/workload';
+import { computeWorkload, getAcwrZone, getReadinessColor } from '@/lib/workload';
 import { useFocusEffect } from '@react-navigation/native';
 import { useRouter } from 'expo-router';
 import React, { useCallback, useMemo, useState } from 'react';
@@ -254,6 +257,8 @@ export default function AthleteHomeScreen() {
   const [cancelling, setCancelling] = useState(false);
   const [showRegime, setShowRegime] = useState(true);
   const [showAttendees, setShowAttendees] = useState(false);
+  // The card whose details are open
+  const [detail, setDetail] = useState<DetailContent | null>(null);
 
   const loadData = useCallback(async (isRefresh = false) => {
     try {
@@ -286,6 +291,8 @@ export default function AthleteHomeScreen() {
         .sort(compareSessionsBySchedule);
       setUpcomingSession(upcoming[0] ?? null);
       setHistory(historyRes.data);
+      // "Your session is starting" reminders, even with the app closed
+      syncSessionReminders(sessions, athlete?.id, finishedIds).catch(() => undefined);
     } catch (err) {
       console.error('Failed to load athlete home data:', err);
     } finally {
@@ -318,6 +325,7 @@ export default function AthleteHomeScreen() {
 
       if (res.success && res.session) {
         setUpcomingSession(res.session);
+        scheduleSessionReminders(res.session).catch(() => undefined);
 
         if (athleteRecord.userId) {
           const link = await getActiveDeviceLink(athleteRecord.userId);
@@ -359,6 +367,7 @@ export default function AthleteHomeScreen() {
             setCancelling(true);
             try {
               const res = await cancelSessionAcceptance(upcomingSession.id, athleteRecord.id);
+              if (res.success) cancelSessionReminders(upcomingSession.id).catch(() => undefined);
               if (res.success && res.session) {
                 setUpcomingSession(res.session);
               }
@@ -393,6 +402,204 @@ export default function AthleteHomeScreen() {
       </SafeAreaView>
     );
   }
+
+  // ─── Card details ───
+  const DAY_NAMES = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  const fmtWhen = (iso: string) =>
+    new Date(iso).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  const fmtMins = (sec: number) => `${Math.round(sec / 60)} min`;
+  const weekStartMs = startOfWeek(new Date()).getTime();
+  const thisWeek = history.filter((r) => new Date(r.completedAt).getTime() >= weekStartMs);
+  const sessionHistoryRow = (r: SessionMetricRecord, value: string): DetailRow => ({
+    label: r.sessionTitle || 'Session',
+    sub: `${fmtWhen(r.completedAt)} · ${fmtMins(r.totalSeconds)}`,
+    value,
+    onPress: () => {
+      setDetail(null);
+      router.push('/athlete/history' as any);
+    },
+  });
+
+  const readinessDetail = (): DetailContent => {
+    const wl = computeWorkload(history.map((r) => ({ completedAt: r.completedAt, load: r.playerLoadAU })));
+    const zone = getAcwrZone(wl.acwr);
+    return {
+      title: 'Today’s readiness',
+      icon: 'heart-pulse',
+      value: wl.acwr === null ? '—' : `${stats.readiness.value}%`,
+      valueColor: getReadinessColor(stats.readiness.label),
+      caption: wl.acwr === null ? 'Finish a few sessions to see your readiness' : `${stats.readiness.label} · ${zone.label}`,
+      sections: [
+        {
+          title: 'Your workload',
+          rows: [
+            { label: 'Last 7 days', value: `${Math.round(wl.acuteTotal)} AU`, icon: 'calendar-week' },
+            { label: 'Weekly average (28 days)', value: `${Math.round(wl.chronicTotal / 4)} AU`, icon: 'calendar-month' },
+            { label: 'Workload ratio (ACWR)', value: wl.acwr !== null ? wl.acwr.toFixed(2) : '—', color: zone.color, icon: 'scale-balance' },
+          ],
+        },
+        {
+          title: 'What it means',
+          rows: [
+            { label: 'Below 0.80', sub: 'Undertraining: you can train harder', color: '#2196F3', value: '•' },
+            { label: '0.80 – 1.30', sub: 'Optimal: keep it up', color: '#10B981', value: '•' },
+            { label: '1.30 – 1.50', sub: 'Elevated: take care, recover well', color: '#F59E0B', value: '•' },
+            { label: 'Above 1.50', sub: 'High risk: rest or train lighter', color: '#EF4444', value: '•' },
+          ],
+          text: 'Readiness compares your last 7 days of training with your usual (28-day) week. A sudden jump in training raises injury risk. Coaching estimate — not a medical result.',
+        },
+      ],
+    };
+  };
+
+  const lastSessionDetail = (): DetailContent => {
+    const r = history[0];
+    if (!r) {
+      return {
+        title: 'Last session',
+        icon: 'history',
+        value: '--',
+        caption: 'No finished sessions yet',
+        sections: [{ title: 'Tip', text: 'Your results appear here after you finish a session with your watch.' }],
+      };
+    }
+    return {
+      title: r.sessionTitle || 'Last session',
+      icon: 'history',
+      value: `${Math.round(r.playerLoadAU)} AU`,
+      caption: fmtWhen(r.completedAt),
+      sections: [
+        {
+          title: 'Results',
+          rows: [
+            { label: 'Duration', value: fmtMins(r.totalSeconds), icon: 'timer-outline' },
+            { label: 'Effort (RPE)', value: r.sessionRpe != null ? `${r.sessionRpe}/10` : '—', icon: 'gauge' },
+            { label: 'Average heart rate', value: r.avgHeartRate ? `${Math.round(r.avgHeartRate)} bpm` : '—', icon: 'heart-outline' },
+            { label: 'Max heart rate', value: r.maxHeartRate ? `${Math.round(r.maxHeartRate)} bpm` : '—', icon: 'heart-flash' },
+            { label: 'Steps', value: r.steps.toLocaleString(), icon: 'shoe-print' },
+            { label: 'Distance', value: r.meters >= 1000 ? `${(r.meters / 1000).toFixed(2)} km` : `${Math.round(r.meters)} m`, icon: 'map-marker-distance' },
+            { label: 'Jumps', value: String(r.jumps), icon: 'arrow-up-bold-outline' },
+            { label: 'Calories', value: r.caloriesBurned ? `${Math.round(r.caloriesBurned)} kcal` : '—', icon: 'fire' },
+            ...(r.watchName ? [{ label: 'Watch', value: r.watchName, icon: 'watch' }] : []),
+          ],
+        },
+      ],
+      action: { label: 'See all history', icon: 'history', onPress: () => router.push('/athlete/history' as any) },
+    };
+  };
+
+  const weekDetail = (): DetailContent => ({
+    title: 'This week',
+    icon: 'calendar-week',
+    value: `${stats.weekSessions}`,
+    caption: `${stats.weekSessions === 1 ? 'session' : 'sessions'} since Monday · ${Math.round(stats.weekDailyLoad.reduce((a, b) => a + b, 0))} AU total`,
+    sections: [
+      {
+        title: 'Load per day',
+        rows: stats.weekDailyLoad.map((load, i) => ({
+          label: DAY_NAMES[i] + (i === stats.todayIndex ? ' (today)' : ''),
+          value: load > 0 ? `${Math.round(load)} AU` : i > stats.todayIndex ? '' : 'Rest',
+          color: load > 0 ? theme.colors.primary : theme.colors.onSurfaceVariant,
+        })),
+      },
+      {
+        title: 'Sessions',
+        rows: thisWeek.map((r) => sessionHistoryRow(r, `${Math.round(r.playerLoadAU)} AU`)),
+        empty: 'No sessions yet this week.',
+      },
+    ],
+  });
+
+  const attendanceDetail = (): DetailContent => {
+    const DAY = 24 * 60 * 60 * 1000;
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const fmt = (x: Date) => `${x.getFullYear()}-${pad(x.getMonth() + 1)}-${pad(x.getDate())}`;
+    const now = new Date();
+    const today = fmt(now);
+    const from = fmt(new Date(now.getTime() - 30 * DAY));
+    const tracked = new Set(history.filter((r) => r.sessionId != null).map((r) => String(r.sessionId)));
+    const past = allSessions
+      .filter((x) => x.date >= from && x.date < today)
+      .sort((a, b) => b.date.localeCompare(a.date));
+    const rows: DetailRow[] = past.map((x) => {
+      const mine = x.acceptedAthletes.find((a) => a.athleteId === athleteRecord?.id);
+      const trained = tracked.has(String(x.id));
+      const status = mine?.status === 'absent' ? 'Absent' : trained ? 'Trained' : mine ? 'Checked in' : 'Missed';
+      return {
+        label: x.title,
+        sub: `${x.date} · ${x.startTime}`,
+        value: status,
+        color: status === 'Missed' || status === 'Absent' ? '#EF4444' : '#10B981',
+        icon: status === 'Missed' || status === 'Absent' ? 'close-circle-outline' : 'check-circle-outline',
+      };
+    });
+    const attended = rows.filter((r) => r.value !== 'Missed' && r.value !== 'Absent').length;
+    return {
+      title: 'Attendance',
+      icon: 'account-check-outline',
+      value: stats.attendancePct !== null ? `${stats.attendancePct}%` : '--',
+      caption: past.length ? `${attended} of ${past.length} sessions in the last 30 days` : 'No sessions in the last 30 days',
+      sections: [{ title: 'Last 30 days', rows, empty: 'No sessions yet.' }],
+    };
+  };
+
+  const jumpsDetail = (): DetailContent => {
+    const best = thisWeek.reduce<SessionMetricRecord | null>((b, r) => (!b || r.jumps > b.jumps ? r : b), null);
+    return {
+      title: 'Jumps this week',
+      icon: 'arrow-up-bold-outline',
+      value: String(stats.weekJumps),
+      caption: best && best.jumps > 0 ? `Most in one session: ${best.jumps} (${best.sessionTitle || 'session'})` : 'Counted by your watch during sessions',
+      sections: [
+        {
+          title: 'Per session',
+          rows: thisWeek.map((r) => sessionHistoryRow(r, `${r.jumps}`)),
+          empty: 'No sessions yet this week.',
+        },
+      ],
+    };
+  };
+
+  const upcomingDetail = (sess: DbSession): DetailContent => ({
+    title: sess.title,
+    icon: sess.locationType === 'at_home' ? 'home' : 'map-marker',
+    caption: `${sess.date} · ${sess.startTime}–${sess.endTime}`,
+    sections: [
+      {
+        title: 'Details',
+        rows: [
+          { label: 'Location', value: sess.locationType === 'at_home' ? 'At home' : sess.venueName || 'Venue', icon: 'map-marker-outline' },
+          ...(sess.coachName ? [{ label: 'Coach', value: sess.coachName, icon: 'whistle-outline' }] : []),
+          { label: 'Planned', value: `${sess.drills.length} drills · ${sess.totalDurationMinutes} min`, icon: 'clock-outline' },
+          {
+            label: 'Your status',
+            value: hasAthleteAccepted(sess, athleteRecord?.id) ? 'Accepted' : 'Not accepted yet',
+            color: hasAthleteAccepted(sess, athleteRecord?.id) ? '#10B981' : '#F59E0B',
+            icon: 'account-check-outline',
+          },
+        ],
+      },
+      {
+        title: `Drills (${sess.drills.length})`,
+        rows: sess.drills.map((d, i) => ({
+          label: `${i + 1}. ${d.name}`,
+          sub: getCategoryConfig(d.category).label,
+          value: `${d.durationMinutes} min`,
+        })),
+        empty: 'No drills added yet.',
+      },
+      {
+        title: `Teammates accepted (${sess.acceptedAthletes.length})`,
+        rows: sess.acceptedAthletes.map((a) => ({
+          label: a.athleteName,
+          value: jerseyById.get(a.athleteId) ? `#${jerseyById.get(a.athleteId)}` : '',
+          icon: 'account-check-outline',
+          color: '#2E7D32',
+        })),
+        empty: 'No one yet.',
+      },
+    ],
+  });
 
   const initials = getInitials(athleteName);
   const isAccepted = hasAthleteAccepted(upcomingSession, athleteRecord?.id);
@@ -462,8 +669,12 @@ export default function AthleteHomeScreen() {
           </TouchableRipple>
         </View>
 
+        {/* ─── Session notifications off on this phone ─── */}
+        <PushStatusBanner />
+
         {/* ─── Today's Readiness Card ─── */}
         <Card
+          onPress={() => setDetail(readinessDetail())}
           mode="elevated"
           style={[
             styles.readinessCard,
@@ -478,7 +689,7 @@ export default function AthleteHomeScreen() {
                 { color: theme.colors.onSurfaceVariant },
               ]}
             >
-              TODAY'S READINESS
+              TODAY&apos;S READINESS
             </Text>
 
             <View style={styles.readinessRingWrapper}>
@@ -504,12 +715,20 @@ export default function AthleteHomeScreen() {
             >
               Coaching estimate — not a medical result
             </Text>
+            <View style={{ alignSelf: 'center' }}>
+              <TapHint label="What this means" />
+            </View>
           </Card.Content>
         </Card>
 
         {/* ─── Stats Grid (2×2) ─── */}
         <View style={styles.statsGrid}>
           {/* Last Session */}
+          <Pressable
+            onPress={() => setDetail(lastSessionDetail())}
+            style={({ pressed }) => [styles.statCell, pressed && { opacity: 0.7 }]}
+            accessibilityRole="button"
+          >
           <Surface
             style={[
               styles.statCard,
@@ -537,9 +756,16 @@ export default function AthleteHomeScreen() {
                 AU
               </Text>
             </View>
+            <TapHint />
           </Surface>
+          </Pressable>
 
           {/* This Week */}
+          <Pressable
+            onPress={() => setDetail(weekDetail())}
+            style={({ pressed }) => [styles.statCell, pressed && { opacity: 0.7 }]}
+            accessibilityRole="button"
+          >
           <Surface
             style={[
               styles.statCard,
@@ -579,9 +805,16 @@ export default function AthleteHomeScreen() {
                 color={theme.colors.primary}
               />
             </View>
+            <TapHint />
           </Surface>
+          </Pressable>
 
           {/* Attendance */}
+          <Pressable
+            onPress={() => setDetail(attendanceDetail())}
+            style={({ pressed }) => [styles.statCell, pressed && { opacity: 0.7 }]}
+            accessibilityRole="button"
+          >
           <Surface
             style={[
               styles.statCard,
@@ -609,9 +842,16 @@ export default function AthleteHomeScreen() {
                 %
               </Text>
             </View>
+            <TapHint />
           </Surface>
+          </Pressable>
 
           {/* Jumps (WK) */}
+          <Pressable
+            onPress={() => setDetail(jumpsDetail())}
+            style={({ pressed }) => [styles.statCell, pressed && { opacity: 0.7 }]}
+            accessibilityRole="button"
+          >
           <Surface
             style={[
               styles.statCard,
@@ -631,7 +871,9 @@ export default function AthleteHomeScreen() {
             >
               {stats.weekJumps}
             </Text>
+            <TapHint />
           </Surface>
+          </Pressable>
         </View>
 
         {/* ─── Next Upcoming Session Card (from Database) ─── */}
@@ -696,8 +938,12 @@ export default function AthleteHomeScreen() {
                 )}
               </View>
 
-              {/* Session Details */}
-              <View style={styles.nextSessionRow}>
+              {/* Session Details (tap for everything about it) */}
+              <Pressable
+                onPress={() => setDetail(upcomingDetail(upcomingSession))}
+                style={({ pressed }) => [styles.nextSessionRow, pressed && { opacity: 0.7 }]}
+                accessibilityRole="button"
+              >
                 <View
                   style={[
                     styles.nextSessionIcon,
@@ -735,8 +981,9 @@ export default function AthleteHomeScreen() {
                       ? '🏠 At Home'
                       : `📍 ${upcomingSession.venueName || 'Ormoc Venue'}`}
                   </Text>
+                  <TapHint label="Session details" />
                 </View>
-              </View>
+              </Pressable>
 
               {/* Acceptance Status / Action Button */}
               {isAccepted ? (
@@ -941,6 +1188,8 @@ export default function AthleteHomeScreen() {
         )}
       </ScrollView>
 
+      <DetailSheet content={detail} onClose={() => setDetail(null)} />
+
       {/* ─── Watch Readiness & Movement Tracking Modal ─── */}
       <WatchReadinessModal
         visible={showWatchModal}
@@ -1017,8 +1266,11 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
     gap: 12,
   },
-  statCard: {
+  statCell: {
     width: '47%',
+    flexGrow: 1,
+  },
+  statCard: {
     flexGrow: 1,
     borderRadius: 16,
     padding: 16,
