@@ -2,24 +2,19 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
   RefreshControl,
-  ScrollView,
   StyleSheet,
   Vibration,
   View,
 } from 'react-native';
 import {
   ActivityIndicator,
-  Avatar,
   Button,
-  Card,
-  Chip,
-  Divider,
   Icon,
-  Surface,
   Text,
   useTheme,
 } from 'react-native-paper';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { RevealScrollView } from '@/components/ui/Reveal';
 import Svg, { Circle, Line, Rect } from 'react-native-svg';
 import { useFocusEffect, useIsFocused } from '@react-navigation/native';
 
@@ -27,6 +22,7 @@ import * as Location from 'expo-location';
 import { useRouter } from 'expo-router';
 
 import TrainingRegimeView from '@/components/TrainingRegimeView';
+import { EmptyState, Initials, ListGroup, ListRow, M3Card, Meta, ScreenHeader, SectionHeader, StatusChip, Tone } from '@/components/ui/m3';
 import VenueMapPreview from '@/components/VenueMapPreview';
 import WatchReadinessModal, { WatchTrackingCard } from '@/components/WatchReadinessModal';
 import { getJerseyNumbersByAthlete } from '@/lib/coachService';
@@ -51,7 +47,7 @@ import {
 import { scheduleSessionReminders } from '@/lib/sessionReminders';
 import { useNow } from '@/lib/useNow';
 import { prefetchProfileFace } from '@/lib/faceMatch';
-import { authenticateOwner, rememberVerifiedForSession, sessionVerifyKey } from '@/lib/wearerVerification';
+import { authenticateOwner, rememberVerifiedForSession } from '@/lib/wearerVerification';
 
 /** Reject GPS fixes less accurate than this (meters) when verifying attendance. */
 const MAX_ACCEPTABLE_ACCURACY_M = 100;
@@ -531,7 +527,7 @@ export default function CheckInScreen() {
       return;
     }
     // This face check also covers starting the session (no second check at Start)
-    await rememberVerifiedForSession(sessionVerifyKey(upcomingSession));
+    await rememberVerifiedForSession(upcomingSession);
 
     setAccepting(true);
     try {
@@ -650,436 +646,182 @@ export default function CheckInScreen() {
     ? 'At Home'
     : upcomingSession?.venueName || 'Ormoc Training Venue';
 
+  // One line about where the athlete is, with a color that says "good / not yet / problem"
+  const locationLine: { text: string; tone: Tone; icon: string } | null = !needsGeofence
+    ? null
+    : !windowOpen
+      ? windowPhase === 'ended'
+        ? { text: 'This session has ended', tone: 'neutral', icon: 'calendar-remove-outline' }
+        : { text: `Check-in opens at ${fmtTime(windowInfo?.opensAt ?? null)}`, tone: 'neutral', icon: 'clock-outline' }
+      : locStatus === 'denied'
+        ? { text: 'Turn on location to check in at the venue', tone: 'bad', icon: 'map-marker-off-outline' }
+        : distance == null
+          ? { text: 'Finding your location…', tone: 'neutral', icon: 'crosshairs-gps' }
+          : insideGeofence
+            ? { text: `You’re at the venue (${Math.round(distance)} m away)`, tone: 'good', icon: 'map-marker-check-outline' }
+            : { text: `${Math.round(distance)} m away. Get within ${radius} m to check in.`, tone: 'warn', icon: 'map-marker-distance' };
+
   return (
-    <SafeAreaView
-      style={[styles.safeArea, { backgroundColor: theme.colors.background }]}
-    >
-      <ScrollView
-        contentContainerStyle={styles.scrollContent}
+    <SafeAreaView edges={['top']} style={[styles.safeArea, { backgroundColor: theme.colors.background }]}>
+      <ScreenHeader title="Check in" />
+      <RevealScrollView
+        contentContainerStyle={ui.content}
         showsVerticalScrollIndicator={false}
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
             onRefresh={() => loadData(true)}
             tintColor={theme.colors.primary}
+            colors={[theme.colors.primary]}
           />
         }
       >
-        {/* ─── Page Title & Athlete Identity ─── */}
-        <View style={styles.titleRow}>
-          <View>
-            <Text
-              variant="headlineLarge"
-              style={[styles.pageTitle, { color: theme.colors.onBackground }]}
-            >
-              Check In
-            </Text>
-            {athleteRecord && (
-              <Text
-                variant="labelMedium"
-                style={{ color: theme.colors.primary, fontWeight: '700' }}
-              >
-                Logged in as {athleteRecord.fullName} · {athleteLabel(athleteRecord)}
-              </Text>
-            )}
-          </View>
-        </View>
-
-        {/* ─── If No Upcoming Session ─── */}
         {!upcomingSession ? (
-          <Card
-            mode="elevated"
-            style={[
-              styles.sessionCard,
-              { backgroundColor: theme.colors.elevation.level1 },
-            ]}
-          >
-            <Card.Content style={styles.emptyContent}>
-              <Icon
-                source="calendar-blank-outline"
-                size={54}
-                color={theme.colors.outlineVariant}
-              />
-              <Text
-                variant="titleMedium"
-                style={{ color: theme.colors.onSurface, fontWeight: '700', marginTop: 12 }}
-              >
-                No Scheduled Session
-              </Text>
-              <Text
-                variant="bodySmall"
-                style={{
-                  color: theme.colors.onSurfaceVariant,
-                  textAlign: 'center',
-                  marginTop: 4,
-                  lineHeight: 18,
-                }}
-              >
-                Your coach has not scheduled any training sessions yet. Once a session is
-                created, you can view the training regime and check in here.
-              </Text>
-              <Button
-                mode="outlined"
-                icon="refresh"
-                onPress={() => loadData(true)}
-                style={{ marginTop: 16, borderRadius: 12 }}
-              >
-                Refresh Sessions
-              </Button>
-            </Card.Content>
-          </Card>
+          <EmptyState
+            icon="calendar-blank-outline"
+            title="No session to check in to"
+            body="When your coach schedules training, you can check in here."
+            action={{ label: 'Refresh', icon: 'refresh', onPress: () => loadData(true) }}
+            style={{ paddingTop: 48 }}
+          />
         ) : (
           <>
-            {/* ─── Session + Location Card ─── */}
-            <Card
-              mode="elevated"
-              style={[
-                styles.sessionCard,
-                { backgroundColor: theme.colors.elevation.level1 },
-              ]}
-            >
-              <Card.Content>
-                {/* Session title & timing */}
-                <View style={styles.sessionHeaderRow}>
-                  <View style={{ flex: 1 }}>
-                    <Text
-                      variant="titleLarge"
-                      style={{ color: theme.colors.onSurface, fontWeight: '700' }}
-                    >
-                      {upcomingSession.title}
-                    </Text>
-                    <Text
-                      variant="bodyMedium"
-                      style={{ color: theme.colors.onSurfaceVariant, marginTop: 3 }}
-                    >
-                      {upcomingSession.date} · {upcomingSession.startTime}–{upcomingSession.endTime}
-                    </Text>
-                    <Text
-                      variant="bodySmall"
-                      style={{ color: theme.colors.primary, fontWeight: '600', marginTop: 2 }}
-                    >
-                      {isHome ? '🏠 At Home Session' : `📍 ${venueDisplay}`}
-                    </Text>
-                  </View>
+            {/* ─── Where and when ─── */}
+            <M3Card>
+              <Text variant="titleLarge" style={{ color: theme.colors.onSurface, fontWeight: '700' }}>
+                {upcomingSession.title}
+              </Text>
+              <View style={{ gap: 6, marginTop: 8, marginBottom: 12 }}>
+                <Meta icon="calendar-clock" text={`${upcomingSession.date} · ${upcomingSession.startTime}–${upcomingSession.endTime}`} />
+                <Meta icon={isHome ? 'home-outline' : 'map-marker-outline'} text={isHome ? 'At home' : venueDisplay} />
+              </View>
+              {/* The venue the coach pinned, on a real map (illustration for at-home
+                  sessions, or venues saved without coordinates) */}
+              {!isHome && venueLat != null && venueLng != null ? (
+                <VenueMapPreview
+                  latitude={venueLat}
+                  longitude={venueLng}
+                  radius={upcomingSession.geofenceRadius || 100}
+                  venueName={venueDisplay}
+                  athletePosition={myPos}
+                  inside={insideGeofence}
+                />
+              ) : (
+                <LocationRadar venueName={venueDisplay} isHome={isHome} radius={upcomingSession.geofenceRadius || 100} />
+              )}
+              {locationLine && (
+                <StatusChip icon={locationLine.icon} label={locationLine.text} tone={locationLine.tone} style={{ marginTop: 12, alignSelf: 'stretch', height: undefined, paddingVertical: 6 }} />
+              )}
+            </M3Card>
 
-                  <Chip
-                    compact
-                    style={{ backgroundColor: theme.colors.primaryContainer }}
-                    textStyle={{
-                      color: theme.colors.primary,
-                      fontSize: 11,
-                      fontWeight: '700',
-                    }}
-                  >
-                    {upcomingSession.totalDurationMinutes} min
-                  </Chip>
-                </View>
-
-                {/* Location Radar Visualization */}
-                {/* The venue the coach pinned, on a real map (illustration for at-home
-                    sessions, or venues saved without coordinates) */}
-                {!isHome && venueLat != null && venueLng != null ? (
-                  <VenueMapPreview
-                    latitude={venueLat}
-                    longitude={venueLng}
-                    radius={upcomingSession.geofenceRadius || 100}
-                    venueName={venueDisplay}
-                    athletePosition={myPos}
-                    inside={insideGeofence}
-                  />
-                ) : (
-                  <LocationRadar
-                    venueName={venueDisplay}
-                    isHome={isHome}
-                    radius={upcomingSession.geofenceRadius || 100}
-                  />
-                )}
-
-                {/* Status indicator row */}
-                <View style={styles.statusRow}>
-                  <View
-                    style={[
-                      styles.statusDot,
-                      {
-                        backgroundColor: isAccepted
-                          ? '#2E7D32'
-                          : theme.colors.primary,
-                      },
-                    ]}
-                  />
-                  <Text
-                    variant="bodyMedium"
-                    style={{ color: theme.colors.onSurface, fontWeight: '600' }}
-                  >
-                    {isHome
-                      ? 'Remote Home Training Active'
-                      : 'Training Venue Geofence Active'}
+            {/* ─── Step 1: check in ─── */}
+            <M3Card>
+              <View style={ui.stepHead}>
+                <StepNumber n={1} done={isAccepted} />
+                <View style={{ flex: 1 }}>
+                  <Text variant="titleMedium" style={{ color: theme.colors.onSurface, fontWeight: '600' }}>
+                    {isAccepted ? 'Checked in' : 'Check in'}
                   </Text>
-                  {!isHome && (
-                    <Text
-                      variant="bodyMedium"
-                      style={{ color: theme.colors.onSurfaceVariant, marginLeft: 4 }}
-                    >
-                      (± {upcomingSession.geofenceRadius || 100}m)
-                    </Text>
-                  )}
-                </View>
-                {needsGeofence && (
-                  <Text
-                    variant="bodySmall"
-                    style={{
-                      marginTop: 6,
-                      fontWeight: '600',
-                      color: insideGeofence ? '#2E7D32' : theme.colors.onSurfaceVariant,
-                    }}
-                  >
-                    {!windowOpen
-                      ? windowPhase === 'ended'
-                        ? 'Session has ended'
-                        : `Check-in opens at ${fmtTime(windowInfo?.opensAt ?? null)}`
-                      : locStatus === 'denied'
-                      ? '⚠️ Location permission denied — enable it to be auto-marked present.'
-                      : distance == null
-                      ? 'Locating you…'
-                      : insideGeofence
-                      ? `✓ You are inside the geofence (${Math.round(distance)}m from venue)`
-                      : `You are ${Math.round(distance)}m from the venue — get within ${radius}m to check in automatically.`}
+                  <Text variant="bodyMedium" style={{ color: theme.colors.onSurfaceVariant }}>
+                    {isAccepted
+                      ? pendingSync
+                        ? 'Saved on your phone. It will reach your coach when you’re online.'
+                        : 'Your coach can see you’re here.'
+                      : `Opens ${CHECK_IN_WINDOW_MINUTES} min before ${upcomingSession.startTime}. After the start you’re marked late.`}
                   </Text>
-                )}
-              </Card.Content>
-            </Card>
-
-            {/* ─── Acceptance Status Banner ─── */}
-            {isAccepted ? (
-              <>
-                <View style={styles.acceptedBanner}>
-                  <Icon source="check-circle" size={24} color="#2E7D32" />
-                  <View style={{ flex: 1 }}>
-                    <Text style={{ color: '#1B5E3B', fontWeight: '700', fontSize: 14 }}>
-                      Checked In & Accepted ✓
-                    </Text>
-                    <Text style={{ color: '#2E7D32', fontSize: 12, marginTop: 2 }}>
-                      {pendingSync
-                        ? '⏳ Saved offline — will sync to your Coach when online'
-                        : `Confirmed with Coach under ${athleteLabel(athleteRecord)} (${athleteRecord?.fullName})`}
-                    </Text>
-                  </View>
-                  <Button
-                    mode="text"
-                    compact
-                    textColor="#C62828"
-                    onPress={handleCancelCheckIn}
-                    loading={cancelling}
-                    disabled={cancelling}
-                    labelStyle={{ fontSize: 12, fontWeight: '700' }}
-                  >
-                    Cancel
-                  </Button>
                 </View>
+              </View>
+              {isAccepted ? (
+                <Button
+                  mode="text"
+                  compact
+                  textColor={theme.colors.error}
+                  onPress={handleCancelCheckIn}
+                  loading={cancelling}
+                  disabled={cancelling}
+                  style={{ alignSelf: 'flex-start', marginLeft: 44 }}
+                >
+                  Cancel check-in
+                </Button>
+              ) : (
+                <Button
+                  mode="contained"
+                  icon="map-marker-check-outline"
+                  onPress={() => handleCheckIn(false)}
+                  loading={accepting}
+                  disabled={accepting || !windowOpen}
+                  contentStyle={{ height: 48 }}
+                  style={{ marginTop: 12 }}
+                >
+                  {accepting ? 'Checking in…' : windowPhase === 'late' ? 'Check in (late)' : 'Check in'}
+                </Button>
+              )}
+            </M3Card>
 
-                {/* Smartwatch Movement Tracking Card */}
+            {/* ─── Step 2: start training with the watch ─── */}
+            <M3Card>
+              <View style={[ui.stepHead, { marginBottom: 12 }]}>
+                <StepNumber n={2} done={false} disabled={!isAccepted} />
+                <View style={{ flex: 1 }}>
+                  <Text
+                    variant="titleMedium"
+                    style={{ color: isAccepted ? theme.colors.onSurface : theme.colors.onSurfaceVariant, fontWeight: '600' }}
+                  >
+                    Start training
+                  </Text>
+                  <Text variant="bodyMedium" style={{ color: theme.colors.onSurfaceVariant }}>
+                    {!isAccepted
+                      ? 'Available after you check in.'
+                      : startGate.reason === 'ended'
+                        ? 'This session has ended.'
+                        : startGate.canStart
+                          ? 'Your watch records the session.'
+                          : `Opens at ${fmtClock(startGate.startsAt)} (in ${formatCountdown(startGate.startsAt!, now)}).`}
+                  </Text>
+                </View>
+              </View>
+              {isAccepted && (
                 <WatchTrackingCard
                   deviceLink={deviceLink}
                   schedule={upcomingSession}
                   onVerifyPress={() => setShowWatchModal(true)}
                   onSetupPress={() => router.push('/athlete/smartwatch-setup' as any)}
+                  onLiveTrackingPress={() => setShowWatchModal(true)}
                 />
-              </>
-            ) : null}
+              )}
+            </M3Card>
 
-            {/* ─── Check In / Acceptance Action Button ─── */}
-            {isAccepted ? (
-              <Button
-                mode="contained"
-                icon="check"
-                disabled
-                style={[styles.checkInButton, { backgroundColor: '#2E7D32' }]}
-                contentStyle={styles.checkInButtonContent}
-                labelStyle={[styles.checkInButtonLabel, { color: '#FFFFFF' }]}
-              >
-                Checked In · {athleteLabel(athleteRecord)}
-              </Button>
-            ) : (
-              <Button
-                mode="contained"
-                icon="clipboard-check-outline"
-                onPress={() => handleCheckIn(false)}
-                loading={accepting}
-                disabled={accepting || !windowOpen}
-                style={styles.checkInButton}
-                contentStyle={styles.checkInButtonContent}
-                labelStyle={styles.checkInButtonLabel}
-              >
-                {accepting
-                  ? 'Confirming Check-in...'
-                  : `Check In Now (${athleteLabel(athleteRecord)})`}
-              </Button>
-            )}
+            {/* ─── Training plan ─── */}
+            <TrainingRegimeView drills={upcomingSession.drills || []} title="Training plan" />
 
-            {/* ─── Start Session (unlocks at the scheduled start time) ─── */}
-            {isAccepted && startGate.reason !== 'ended' && (
-              <Button
-                mode="contained"
-                icon={startGate.canStart ? 'play-circle-outline' : 'clock-outline'}
-                onPress={() => setShowWatchModal(true)}
-                disabled={!startGate.canStart}
-                style={[styles.checkInButton, { marginTop: 10 }]}
-                contentStyle={styles.checkInButtonContent}
-                labelStyle={styles.checkInButtonLabel}
-              >
-                {startGate.canStart
-                  ? 'Start Session'
-                  : `Start Session · opens ${fmtClock(startGate.startsAt)} (in ${formatCountdown(startGate.startsAt!, now)})`}
-              </Button>
-            )}
-
-            {/* ─── Disclaimer ─── */}
-            <Text
-              variant="bodySmall"
-              style={[styles.disclaimer, { color: theme.colors.onSurfaceVariant }]}
-            >
-              Check-in confirms you are at the venue. Tracking starts with Start Session at the scheduled time.
-            </Text>
-
-            {/* ─── Training Regime Breakdown (Live from Database) ─── */}
-            <TrainingRegimeView
-              drills={upcomingSession.drills || []}
-              title={`${upcomingSession.title} Regime`}
-            />
-
-            {/* ─── Window Status Card ─── */}
-            <Card
-              mode="outlined"
-              style={[
-                styles.windowCard,
-                { borderColor: theme.colors.outlineVariant },
-              ]}
-            >
-              <Card.Content style={styles.windowCardContent}>
-                {/* Text wraps beside the chip instead of pushing it off screen */}
-                <View style={styles.windowCardText}>
-                  <Text
-                    variant="titleSmall"
-                    style={{ color: theme.colors.onSurface, fontWeight: '700' }}
-                  >
-                    Check-in Window
-                  </Text>
-                  <Text
-                    variant="bodySmall"
-                    style={{ color: theme.colors.onSurfaceVariant, marginTop: 2 }}
-                  >
-                    Opens {CHECK_IN_WINDOW_MINUTES} min prior to {upcomingSession.startTime}. Arriving after the start is marked Late.
-                  </Text>
-                </View>
-                <Chip
-                  compact
-                  icon="clock-check-outline"
-                  style={{ backgroundColor: theme.colors.primaryContainer, flexShrink: 0 }}
-                  textStyle={{
-                    color: theme.colors.primary,
-                    fontSize: 12,
-                    fontWeight: '700',
-                  }}
-                >
-                  {isAccepted
-                    ? 'Checked In'
-                    : windowPhase === 'not_open'
-                    ? 'Not Open'
-                    : windowPhase === 'late'
-                    ? 'Late'
-                    : windowPhase === 'ended'
-                    ? 'Closed'
-                    : 'Active'}
-                </Chip>
-              </Card.Content>
-            </Card>
-
-            {/* ─── Accepted Athletes Roster (With Athlete IDs) ─── */}
+            {/* ─── Teammates ─── */}
             {attendees.length > 0 && (
-              <Surface
-                style={[
-                  styles.rosterCard,
-                  {
-                    backgroundColor: theme.colors.elevation.level1,
-                    borderColor: theme.colors.outlineVariant,
-                  },
-                ]}
-                elevation={0}
-              >
-                <View style={styles.rosterHeader}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                    <Icon source="account-multiple-check" size={20} color={theme.colors.primary} />
-                    <Text
-                      variant="titleSmall"
-                      style={{ color: theme.colors.onSurface, fontWeight: '700' }}
-                    >
-                      Accepted Teammates ({attendees.length})
-                    </Text>
-                  </View>
-                  <Button
-                    compact
-                    mode="text"
-                    onPress={() => setShowAttendees(!showAttendees)}
-                    labelStyle={{ fontSize: 12 }}
-                  >
-                    {showAttendees ? 'Hide' : 'Show All'}
-                  </Button>
-                </View>
-
+              <>
+                <SectionHeader
+                  title={`Teammates going (${attendees.length})`}
+                  action={{ label: showAttendees ? 'Hide' : 'Show', onPress: () => setShowAttendees(!showAttendees) }}
+                />
                 {showAttendees && (
-                  <View style={styles.rosterList}>
-                    <Divider style={{ marginVertical: 8 }} />
+                  <ListGroup>
                     {attendees.map((item, idx) => {
                       const isMe = item.athleteId === athleteRecord?.id;
+                      const jersey = jerseyById.get(item.athleteId);
                       return (
-                        <View key={idx} style={styles.attendeeRow}>
-                          <Avatar.Text
-                            size={28}
-                            label={item.athleteName.slice(0, 2).toUpperCase()}
-                            style={{
-                              backgroundColor: isMe
-                                ? theme.colors.primary
-                                : theme.colors.elevation.level3,
-                            }}
-                            color={isMe ? '#FFFFFF' : theme.colors.onSurface}
-                            labelStyle={{ fontSize: 11, fontWeight: '700' }}
-                          />
-                          <View style={{ flex: 1, marginLeft: 10 }}>
-                            <Text
-                              variant="bodyMedium"
-                              style={{
-                                color: theme.colors.onSurface,
-                                fontWeight: isMe ? '700' : '500',
-                              }}
-                            >
-                              {item.athleteName} {isMe ? '(You)' : ''}
-                            </Text>
-                            <Text
-                              variant="labelSmall"
-                              style={{ color: theme.colors.primary, fontWeight: '700' }}
-                            >
-                              {jerseyById.get(item.athleteId)
-                                ? `#${jerseyById.get(item.athleteId)}`
-                                : `Athlete ID #${item.athleteId}`}
-                            </Text>
-                          </View>
-                          <Chip
-                            compact
-                            style={{ backgroundColor: '#E8F5E9' }}
-                            textStyle={{ color: '#2E7D32', fontSize: 10, fontWeight: '700' }}
-                          >
-                            Accepted
-                          </Chip>
-                        </View>
+                        <ListRow
+                          key={idx}
+                          title={`${item.athleteName}${isMe ? ' (you)' : ''}`}
+                          subtitle={jersey ? `#${jersey}` : undefined}
+                          left={<Initials name={item.athleteName} size={36} tone={isMe ? 'primary' : 'neutral'} />}
+                        />
                       );
                     })}
-                  </View>
+                  </ListGroup>
                 )}
-              </Surface>
+              </>
             )}
           </>
         )}
-      </ScrollView>
+      </RevealScrollView>
 
       {/* ─── Watch Readiness & Movement Tracking Modal ─── */}
       <WatchReadinessModal
@@ -1098,6 +840,24 @@ export default function CheckInScreen() {
     </SafeAreaView>
   );
 }
+
+/** Numbered step marker; turns into a check when the step is done. */
+function StepNumber({ n, done, disabled }: { n: number; done: boolean; disabled?: boolean }) {
+  const theme = useTheme();
+  const bg = done ? theme.colors.primary : disabled ? theme.colors.surfaceVariant : theme.colors.primaryContainer;
+  const fg = done ? theme.colors.onPrimary : disabled ? theme.colors.onSurfaceVariant : theme.colors.onPrimaryContainer;
+  return (
+    <View style={[ui.step, { backgroundColor: bg }]}>
+      {done ? <Icon source="check" size={18} color={fg} /> : <Text variant="labelLarge" style={{ color: fg, fontWeight: '700' }}>{n}</Text>}
+    </View>
+  );
+}
+
+const ui = StyleSheet.create({
+  content: { padding: 16, paddingTop: 4, paddingBottom: 32, gap: 12 },
+  stepHead: { flexDirection: 'row', alignItems: 'flex-start', gap: 12 },
+  step: { width: 32, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center' },
+});
 
 // ─── Styles ──────────────────────────────────────────────────
 

@@ -15,6 +15,7 @@ import {
 } from 'react-native';
 import {
   Avatar,
+  IconButton,
   Button,
   Card,
   Divider,
@@ -31,7 +32,7 @@ export default function CoachForgotPasswordScreen() {
   const theme = useTheme();
   const router = useRouter();
 
-  // Screen steps: 1 = Verify Identity, 2 = Create New Password
+  // Screen steps: 1 = Verify Identity, 2 = Create a new password
   const [step, setStep] = useState<1 | 2>(1);
 
   // Step 1: Verification Inputs
@@ -158,7 +159,7 @@ export default function CoachForgotPasswordScreen() {
     }
   };
 
-  // ─── Step 2: Update Password ─────────────────────────────────
+  // ─── Step 2: Update password ─────────────────────────────────
   const handleUpdatePassword = async () => {
     if (!newPassword.trim()) {
       setError('Please enter a new password.');
@@ -200,11 +201,16 @@ export default function CoachForgotPasswordScreen() {
         throw new Error(tableError.message || 'Failed to update password.');
       }
 
-      // 2. Also attempt to update Supabase Auth password if session exists
+      // 2. Copy the new password to Supabase Auth too (supabase_login_sync.sql), so the
+      // next sign-in gets a real session. Sign-in repairs it as well if this fails.
       try {
-        await supabase.auth.updateUser({ password: newPassword });
-      } catch (authErr) {
-        // Non-blocking if no active auth session
+        await supabase.rpc('sa_sync_auth_login', {
+          p_role: 'coach',
+          p_login: verifiedCoach.username,
+          p_password: newPassword,
+        });
+      } catch {
+        // Non-blocking: sign-in resyncs the login
       }
 
       Alert.alert(
@@ -237,25 +243,16 @@ export default function CoachForgotPasswordScreen() {
           showsVerticalScrollIndicator={false}
         >
           {/* ─── Branding Section ─── */}
-          <View style={styles.brandingSection}>
+          {router.canGoBack() && (
+            <IconButton icon="arrow-left" onPress={() => router.back()} accessibilityLabel="Back" style={{ marginLeft: -12, marginBottom: 8 }} />
+          )}
+          <View style={[styles.brandingSection, { alignItems: 'flex-start', marginBottom: 24 }]}>
             <Avatar.Icon
-              size={72}
-              icon="whistle"
-              style={{ backgroundColor: theme.colors.primary }}
-              color={theme.colors.onPrimary}
+              size={64}
+              icon="lock-reset"
+              style={{ backgroundColor: theme.colors.primaryContainer }}
+              color={theme.colors.onPrimaryContainer}
             />
-            <Text
-              variant="headlineMedium"
-              style={[styles.appTitle, { color: theme.colors.onBackground }]}
-            >
-              SmartAthlete
-            </Text>
-            <Text
-              variant="bodyMedium"
-              style={{ color: theme.colors.onSurfaceVariant }}
-            >
-              EVSU Ormoc · Coach Portal
-            </Text>
           </View>
 
           {/* ─── Form Section ─── */}
@@ -267,7 +264,7 @@ export default function CoachForgotPasswordScreen() {
                   variant="headlineSmall"
                   style={[styles.formTitle, { color: theme.colors.onBackground }]}
                 >
-                  Coach Forgot Password
+                  Reset your password
                 </Text>
                 <Text
                   variant="bodyMedium"
@@ -386,13 +383,13 @@ export default function CoachForgotPasswordScreen() {
                 </Button>
               </>
             ) : (
-              /* ─── Step 2: Create New Password ─── */
+              /* ─── Step 2: Create a new password ─── */
               <>
                 <Text
                   variant="headlineSmall"
                   style={[styles.formTitle, { color: theme.colors.onBackground }]}
                 >
-                  Create New Password
+                  Create a new password
                 </Text>
 
                 {/* Verified Account Card */}
@@ -477,7 +474,7 @@ export default function CoachForgotPasswordScreen() {
                   disabled={loading}
                 />
 
-                {/* Update Password Button */}
+                {/* Update password Button */}
                 <Button
                   mode="contained"
                   onPress={handleUpdatePassword}
@@ -487,7 +484,7 @@ export default function CoachForgotPasswordScreen() {
                   loading={loading}
                   disabled={loading}
                 >
-                  Update Password
+                  Update password
                 </Button>
 
                 {/* Back to Step 1 */}
@@ -521,7 +518,7 @@ export default function CoachForgotPasswordScreen() {
               style={styles.switchRoleButton}
               disabled={loading}
             >
-              Are you an Athlete? Reset Athlete Password
+              Athlete? Reset an athlete password
             </Button>
           </View>
 
@@ -531,7 +528,7 @@ export default function CoachForgotPasswordScreen() {
               variant="bodySmall"
               style={[styles.footerText, { color: theme.colors.onSurfaceVariant }]}
             >
-              Data is protected under RA 10173 (Data Privacy Act).
+              © 2026 SmartLit. All Rights Reserved
             </Text>
           </View>
         </ScrollView>
@@ -577,7 +574,7 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   formTitle: {
-    fontWeight: '600',
+    fontWeight: '400',
     marginBottom: 4,
   },
   formSubtitle: {

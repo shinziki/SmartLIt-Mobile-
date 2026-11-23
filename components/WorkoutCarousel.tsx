@@ -286,6 +286,15 @@ function WorkoutCard({
                     />
                 </View>
 
+                {workout.group ? (
+                    <Text
+                        variant="labelSmall"
+                        numberOfLines={1}
+                        style={{ color: tone, textTransform: 'uppercase', letterSpacing: 0.4 }}
+                    >
+                        {workout.group}
+                    </Text>
+                ) : null}
                 <Text
                     variant="bodyMedium"
                     numberOfLines={2}

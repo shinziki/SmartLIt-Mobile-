@@ -1,7 +1,9 @@
 import PasswordRequirements from '@/components/PasswordRequirements';
+import { consentStatements, PrivacyNoticeSections } from '@/components/PrivacyConsentScreen';
 import { getPasswordError } from '@/lib/passwordValidation';
 import { hasPrivacySchema, PRIVACY_SCHEMA_MISSING_MESSAGE } from '@/lib/accountLookup';
-import { emailHash, hashPassword, maskEmail, maskName } from '@/lib/privacy';
+import { emailHash, hashPassword, maskEmail, maskName, toEmailHash } from '@/lib/privacy';
+import { recordConsent } from '@/lib/privacyConsent';
 import { supabase } from '@/lib/supabase';
 import DateTimePicker, { DateTimePickerEvent } from '@react-native-community/datetimepicker';
 import { useRouter } from 'expo-router';
@@ -17,7 +19,9 @@ import {
 } from 'react-native';
 import {
     Avatar,
+    IconButton,
     Button,
+    Checkbox,
     Menu,
     Modal,
     Portal,
@@ -55,7 +59,18 @@ export default function AthleteRegisterScreen() {
     const [error, setError] = useState('');
     const [snackbarVisible, setSnackbarVisible] = useState(false);
 
+    // Privacy & data consent (RA 10173): a new coach agrees before the account is made
+    const consentText = consentStatements('coach');
+    const [noticeVisible, setNoticeVisible] = useState(false);
+    const [agreeConsent, setAgreeConsent] = useState(false);
+    const [agreeConfidential, setAgreeConfidential] = useState(false);
+
     const handleRegister = async () => {
+        if (!agreeConsent || !agreeConfidential) {
+            setError('Please read the privacy notice and tick both boxes to continue.');
+            setSnackbarVisible(true);
+            return;
+        }
         const cleanEmail = email.trim().toLowerCase();
         const emailRegex = /^[^\s@]+@evsu\.edu\.ph$/;
 
@@ -150,10 +165,20 @@ export default function AthleteRegisterScreen() {
                 setLoading(false);
                 return;
             }
-            // 4. Notify user and redirect
+            // 4. The consent given above, so the notice isn't asked again at first sign-in.
+            // Kept under the auth account and under the saved-login id (used when signing
+            // in with the saved login only); uploaded once the coach is signed in.
+            const consentIds = [authData.user?.id, `coach:${toEmailHash(cleanEmail)}`].filter(
+                (id): id is string => !!id
+            );
+            for (const id of consentIds) {
+                await recordConsent(id, true, 'coach').catch(() => undefined);
+            }
+
+            // 5. Notify user and redirect
             Alert.alert(
-                'Account Created',
-                'Your coach account has been created successfully! Please check your email to verify your account.',
+                'Account created',
+                'Your coach account is ready. You can now sign in.',
                 [{ text: 'OK', onPress: () => router.push('/coach-sign-in') }]
             );
         } catch (err: any) {
@@ -195,25 +220,16 @@ export default function AthleteRegisterScreen() {
                     showsVerticalScrollIndicator={false}
                 >
                     {/* ─── Branding Section ─── */}
-                    <View style={styles.brandingSection}>
-                        <Avatar.Icon
-                            size={72}
-                            icon="account"
-                            style={{ backgroundColor: theme.colors.primary }}
-                            color={theme.colors.onPrimary}
-                        />
-                        <Text
-                            variant="headlineMedium"
-                            style={[styles.appTitle, { color: theme.colors.onBackground }]}
-                        >
-                            SmartAthlete
-                        </Text>
-                        <Text
-                            variant="bodyMedium"
-                            style={{ color: theme.colors.onSurfaceVariant }}
-                        >
-                            EVSU Ormoc · Athletic Management
-                        </Text>
+                    {router.canGoBack() && (
+                      <IconButton icon="arrow-left" onPress={() => router.back()} accessibilityLabel="Back" style={{ marginLeft: -12, marginBottom: 8 }} />
+                    )}
+                    <View style={[styles.brandingSection, { alignItems: 'flex-start', marginBottom: 24 }]}>
+                      <Avatar.Icon
+                        size={64}
+                        icon="account-plus-outline"
+                        style={{ backgroundColor: theme.colors.primaryContainer }}
+                        color={theme.colors.onPrimaryContainer}
+                      />
                     </View>
 
                     {/* ─── Form Section ─── */}
@@ -222,7 +238,7 @@ export default function AthleteRegisterScreen() {
                             variant="headlineSmall"
                             style={[styles.formTitle, { color: theme.colors.onBackground }]}
                         >
-                            Coach Register
+                            Create your coach account
                         </Text>
                         <Text
                             variant="bodyMedium"
@@ -461,12 +477,78 @@ export default function AthleteRegisterScreen() {
                             </Button>
                         </View>
 
+                        {/* Privacy & data consent */}
+                        <View style={[styles.consentBox, { borderColor: theme.colors.outlineVariant }]}>
+                            <Text variant="titleSmall" style={{ fontWeight: '800', color: theme.colors.onSurface }}>
+                                Privacy & data consent
+                            </Text>
+                            <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant, marginTop: 4 }}>
+                                As a coach you will see your athletes’ personal data. Please read how SmartLit
+                                handles it (RA 10173, Data Privacy Act).
+                            </Text>
+                            <Button
+                                mode="outlined"
+                                icon="shield-lock-outline"
+                                onPress={() => setNoticeVisible(true)}
+                                style={{ marginTop: 10, borderRadius: 12 }}
+                            >
+                                Read the privacy notice
+                            </Button>
+                            <Pressable style={styles.consentRow} onPress={() => setAgreeConsent((v) => !v)}>
+                                <Checkbox.Android
+                                    status={agreeConsent ? 'checked' : 'unchecked'}
+                                    onPress={() => setAgreeConsent((v) => !v)}
+                                />
+                                <Text variant="bodySmall" style={[styles.consentText, { color: theme.colors.onSurface }]}>
+                                    {consentText.agree}
+                                </Text>
+                            </Pressable>
+                            <Pressable style={styles.consentRow} onPress={() => setAgreeConfidential((v) => !v)}>
+                                <Checkbox.Android
+                                    status={agreeConfidential ? 'checked' : 'unchecked'}
+                                    onPress={() => setAgreeConfidential((v) => !v)}
+                                />
+                                <Text variant="bodySmall" style={[styles.consentText, { color: theme.colors.onSurface }]}>
+                                    {consentText.second}
+                                </Text>
+                            </Pressable>
+                        </View>
+
+                        <Portal>
+                            <Modal
+                                visible={noticeVisible}
+                                onDismiss={() => setNoticeVisible(false)}
+                                contentContainerStyle={[styles.noticeModal, { backgroundColor: theme.colors.background }]}
+                            >
+                                <Text variant="titleLarge" style={{ fontWeight: '800', color: theme.colors.onSurface, marginBottom: 8 }}>
+                                    Your privacy
+                                </Text>
+                                <ScrollView style={{ flexGrow: 0 }}>
+                                    <PrivacyNoticeSections role="coach" />
+                                </ScrollView>
+                                <Button
+                                    mode="contained"
+                                    onPress={() => {
+                                        // The confidentiality pledge stays a separate, explicit tick
+                                        setNoticeVisible(false);
+                                        setAgreeConsent(true);
+                                    }}
+                                    style={{ marginTop: 12, borderRadius: 12 }}
+                                >
+                                    I have read this and agree
+                                </Button>
+                                <Button mode="text" onPress={() => setNoticeVisible(false)}>
+                                    Close
+                                </Button>
+                            </Modal>
+                        </Portal>
+
                         {/* Sign In Button */}
                         <Button
                             mode="contained"
                             onPress={handleRegister}
                             loading={loading}
-                            disabled={loading}
+                            disabled={loading || !agreeConsent || !agreeConfidential}
                             style={styles.signInButton}
                             contentStyle={styles.signInButtonContent}
                             labelStyle={styles.signInButtonLabel}
@@ -552,7 +634,7 @@ const styles = StyleSheet.create({
         flex: 1,
     },
     formTitle: {
-        fontWeight: '600',
+        fontWeight: '400',
         marginBottom: 4,
     },
     formSubtitle: {
@@ -611,6 +693,29 @@ const styles = StyleSheet.create({
         paddingVertical: 6,
     },
 
+    // ─── Privacy consent ───
+    consentBox: {
+        borderWidth: 1,
+        borderRadius: 14,
+        padding: 12,
+        marginTop: 8,
+        marginBottom: 8,
+    },
+    consentRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        marginTop: 6,
+        paddingRight: 8,
+    },
+    consentText: {
+        flex: 1,
+    },
+    noticeModal: {
+        margin: 16,
+        padding: 16,
+        borderRadius: 18,
+        maxHeight: '85%',
+    },
     // ─── Modal & Menu ───
     dateModalContainer: {
         marginHorizontal: 24,

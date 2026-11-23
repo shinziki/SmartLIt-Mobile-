@@ -185,7 +185,7 @@ export default function SmartwatchSetupScreen() {
       // Without its permanent ID the one-account-per-watch rule can't be applied
       await disconnectBleDevice(watch.deviceId);
       setErrorMsg(
-        'This watch is running an older SmartAthlete app. Update the app on the watch, then try linking again.'
+        'This watch is running an older SmartLit app. Update the app on the watch, then try linking again.'
       );
       return;
     }

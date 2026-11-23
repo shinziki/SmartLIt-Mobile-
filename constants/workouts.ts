@@ -19,6 +19,8 @@ export type WorkoutMotionKind =
     | 'press';
 
 export interface WorkoutSuggestion {
+    /** Sub-group within the drill type, shown on the card (e.g. Plyometrics: "Box drills") */
+    group?: string;
     name: string;
     description: string;
     /** Rough time a coach might give it (a guide only; the coach sets the real duration) */
@@ -180,6 +182,168 @@ export const WORKOUT_SUGGESTIONS: Record<DrillCategory, WorkoutSuggestion[]> = {
             description: 'Leap sideways from one foot to the other like a speed skater.',
             minutes: 3,
             icon: 'swap-horizontal',
+            motion: 'hop',
+        },
+    ],
+
+    // Accelerometer jump detection + ground-contact time, gyroscope, barometer, heart rate.
+    // Grouped by the standard plyometric progression (jumps in place, standing jumps,
+    // multiple hops & jumps, bounds, box drills, depth jumps). Lower body only: upper-body
+    // plyometrics (med-ball throws, clap push-ups) move only the arms, which the watch can't
+    // tell apart from the same arm movement without the ball or the push-up.
+    // The watch picks how to verify each one from its name (PlyoStyle in WorkoutSensorTracker.kt):
+    // keep the words it keys on (hop, bound, split, continuous, standing, box, depth…).
+    Plyometrics: [
+        {
+            group: 'Jumps in place',
+            name: 'Pogo hops',
+            description: 'Bounce on the balls of your feet with stiff ankles, off the ground again as fast as you can.',
+            minutes: 2,
+            icon: 'arrow-up-bold',
+            motion: 'hop',
+        },
+        {
+            group: 'Jumps in place',
+            name: 'Repeated tuck jumps',
+            description: 'Jump and pull both knees to your chest, then rebound straight into the next one.',
+            minutes: 2,
+            icon: 'arrow-collapse-up',
+            motion: 'hop',
+        },
+        {
+            group: 'Jumps in place',
+            name: 'Split-squat jumps',
+            description: 'From a lunge, jump and switch legs in the air, land in a lunge and jump again straight away.',
+            minutes: 3,
+            icon: 'human-male-height',
+            motion: 'hop',
+        },
+        {
+            group: 'Standing jumps',
+            name: 'Countermovement jumps',
+            description: 'Dip quickly and jump straight up as high as you can. Land, reset and repeat.',
+            minutes: 3,
+            icon: 'arrow-up-bold-circle-outline',
+            motion: 'hop',
+        },
+        {
+            group: 'Standing jumps',
+            name: 'Standing broad jumps',
+            description: 'From both feet, swing your arms and jump forward as far as you can. Stick the landing, then reset.',
+            minutes: 3,
+            icon: 'arrow-right-bold',
+            motion: 'hop',
+        },
+        {
+            group: 'Standing jumps',
+            name: 'Standing lateral jumps',
+            description: 'Jump sideways as far as you can from both feet, stick the landing, then jump back.',
+            minutes: 3,
+            icon: 'arrow-left-right-bold',
+            motion: 'hop',
+        },
+        {
+            group: 'Standing jumps',
+            name: 'Single-leg vertical jumps',
+            description: 'On one leg, jump straight up as high as you can, land on the same leg and reset. Switch legs.',
+            minutes: 3,
+            icon: 'human-handsup',
+            motion: 'hop',
+        },
+        {
+            group: 'Multiple hops & jumps',
+            name: 'Hurdle hops',
+            description: 'Two-footed hops over a row of low hurdles or cones, rebounding straight into the next one.',
+            minutes: 3,
+            icon: 'gate',
+            motion: 'hop',
+        },
+        {
+            group: 'Multiple hops & jumps',
+            name: 'Lateral line hops',
+            description: 'Feet together, hop side to side over a line, spending as little time on the ground as possible.',
+            minutes: 2,
+            icon: 'arrow-left-right',
+            motion: 'hop',
+        },
+        {
+            group: 'Multiple hops & jumps',
+            name: 'Zig-zag hops',
+            description: 'Two-footed hops diagonally left and right down a line of cones, rebounding off each landing.',
+            minutes: 3,
+            icon: 'vector-polyline',
+            motion: 'hop',
+        },
+        {
+            group: 'Multiple hops & jumps',
+            name: 'Single-leg hops',
+            description: 'Hop forward on one leg, rebounding quickly off each landing, then switch legs.',
+            minutes: 3,
+            icon: 'walk',
+            motion: 'hop',
+        },
+        {
+            group: 'Multiple hops & jumps',
+            name: 'Continuous broad jumps',
+            description: 'Broad jump forward, then rebound straight into the next one with as little ground time as possible.',
+            minutes: 3,
+            icon: 'chevron-triple-right',
+            motion: 'hop',
+        },
+        {
+            group: 'Bounds',
+            name: 'Alternate-leg bounding',
+            description: 'Exaggerated running strides: drive off one leg, fly forward and land on the other, then go again.',
+            minutes: 3,
+            icon: 'run-fast',
+            motion: 'hop',
+        },
+        {
+            group: 'Bounds',
+            name: 'Skater bounds',
+            description: 'Bound sideways from one leg to the other, landing on the outside leg and pushing straight back.',
+            minutes: 3,
+            icon: 'swap-horizontal',
+            motion: 'hop',
+        },
+        {
+            group: 'Box drills',
+            name: 'Box jumps',
+            description: 'Jump from both feet onto a box (30-75 cm), land softly standing tall, then step down and reset.',
+            minutes: 4,
+            icon: 'cube-outline',
+            motion: 'hop',
+        },
+        {
+            group: 'Box drills',
+            name: 'Lateral box jumps',
+            description: 'Stand beside the box and jump sideways onto it, land softly, step down and repeat on the other side.',
+            minutes: 4,
+            icon: 'cube-outline',
+            motion: 'hop',
+        },
+        {
+            group: 'Box drills',
+            name: 'Single-leg box jumps',
+            description: 'Jump from one leg onto a low box, land on the same leg, step down and reset. Switch legs.',
+            minutes: 4,
+            icon: 'cube-outline',
+            motion: 'hop',
+        },
+        {
+            group: 'Depth jumps',
+            name: 'Depth jumps',
+            description: 'Step (don\'t jump) off a box, and the moment your feet land, jump straight up as high as you can.',
+            minutes: 4,
+            icon: 'arrow-down-bold',
+            motion: 'hop',
+        },
+        {
+            group: 'Depth jumps',
+            name: 'Depth jump to broad jump',
+            description: 'Step off a box and, as soon as you land, jump forward as far as you can. Climb back up and reset.',
+            minutes: 4,
+            icon: 'arrow-bottom-right-bold-outline',
             motion: 'hop',
         },
     ],

@@ -54,6 +54,8 @@ function send(s: LiveTrackingState & { athleteId: number }) {
       watchConnected: s.isWatchConnected,
       paused: s.isPaused,
     },
+    // Jump-like movements the watch didn't count (arm swing / no heart-rate rise)
+    jumpsRejected: s.watchJumpsRejected,
   }).catch(() => undefined);
 }
 

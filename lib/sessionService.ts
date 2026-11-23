@@ -4,6 +4,7 @@ import { getSavedCoachEmail } from './coachSession';
 import { findAccountByEmail } from './accountLookup';
 import { maskFullName } from './privacy';
 import { supabase } from './supabase';
+import { hrRecoveryOf } from './fatigue';
 
 import { DrillCategory, MetricType, normalizeCategory } from '@/constants/regimes';
 
@@ -18,6 +19,10 @@ export interface SessionDrill {
   durationMinutes: number;
   category: DrillCategory;
   targetMetrics?: MetricType[];
+  /** Optional target (Strength / Jumping / Plyometrics): sets × reps, rest between sets. See drillTargets.ts */
+  sets?: number;
+  reps?: number;
+  restSeconds?: number;
 }
 
 /** Sessions saved with an old drill type load as the current type it maps to. */
@@ -144,7 +149,15 @@ interface PendingMetrics {
   summary: CompletedMetricsSummary;
   athleteId?: number;
   queuedAt: string;
+  /** Uploads that failed with a server error (not a lost connection) */
+  failures?: number;
 }
+
+/** A result that keeps failing with a server error is dropped after this many tries. */
+const MAX_METRICS_FAILURES = 10;
+
+/** Same finished run (one athlete finishes a run at one moment). */
+const metricsKey = (m: PendingMetrics) => `${m.athleteId ?? '*'}|${m.summary.completedAt}`;
 
 /** Live progress of one athlete in one session (tbl_session_progress). */
 export interface SessionProgress {
@@ -189,6 +202,11 @@ export interface SessionProgress {
   };
   /** When the athlete started (first upload of the session) */
   startedAt?: string | null;
+  /**
+   * Jump-like movements the watch didn't count: faked with an arm swing, or the heart rate
+   * didn't rise (supabase_jump_integrity.sql). Undefined before that SQL has run.
+   */
+  jumpsRejected?: number;
 }
 
 export type SupervisionStatus = 'pending' | 'approved' | 'rejected';
@@ -262,6 +280,7 @@ async function upsertProgress(p: SessionProgress): Promise<{ ok: boolean; offlin
     row.live_watch_connected = p.live.watchConnected;
     row.live_paused = p.live.paused;
   }
+  if (p.jumpsRejected !== undefined) row.jumps_rejected = p.jumpsRejected;
   const send = (r: Record<string, unknown>) =>
     withTimeout(
       supabase.from('tbl_session_progress').upsert(r, { onConflict: 'session_id,athlete_id' }) as PromiseLike<any>
@@ -272,9 +291,13 @@ async function upsertProgress(p: SessionProgress): Promise<{ ok: boolean; offlin
     // live_*: supabase_coach_live_monitoring.sql)
     let current = row;
     let { error } = await send(current);
-    for (let i = 0; i < 4 && error; i++) {
+    for (let i = 0; i < 5 && error; i++) {
       const msg = error.message ?? '';
-      if (/supervision_/.test(msg)) {
+      if (/jumps_rejected/.test(msg)) {
+        // supabase_jump_integrity.sql not run yet
+        const { jumps_rejected: _j, ...rest } = current;
+        current = rest;
+      } else if (/supervision_/.test(msg)) {
         const { supervision_status: _ss, supervision_requested_at: _sr, ...rest } = current;
         current = rest;
       } else if (/live_/.test(msg)) {
@@ -465,6 +488,7 @@ export async function getSessionProgress(
                 paused: r.live_paused ?? null,
               },
         startedAt: r.started_at ?? null,
+        jumpsRejected: r.jumps_rejected ?? undefined,
       };
       return [progressKey(p), p];
     })
@@ -638,12 +662,37 @@ async function enqueueCheckIn(item: PendingCheckIn): Promise<void> {
 }
 
 let flushing = false;
+let flushRun: Promise<{ synced: number; remaining: number }> | null = null;
+let flushAgain = false;
+
+/**
+ * Uploads queued check-ins, session results and progress. Safe to call repeatedly (app
+ * foreground, screen focus, periodic timer, a session just finished). A call made while
+ * an upload is running makes it go round once more, so nothing new waits for the timer.
+ */
+export function flushOfflineQueue(): Promise<{ synced: number; remaining: number }> {
+  if (flushRun) {
+    flushAgain = true;
+    return flushRun;
+  }
+  flushRun = (async () => {
+    let result: { synced: number; remaining: number };
+    do {
+      flushAgain = false;
+      result = await flushOnce();
+    } while (flushAgain && result.remaining > 0);
+    return result;
+  })().finally(() => {
+    flushRun = null;
+  });
+  return flushRun;
+}
 
 /**
  * Uploads queued check-ins and session metrics. Safe to call repeatedly
  * (app foreground, screen focus, periodic timer). Items stay queued while offline.
  */
-export async function flushOfflineQueue(): Promise<{ synced: number; remaining: number }> {
+async function flushOnce(): Promise<{ synced: number; remaining: number }> {
   if (flushing) return { synced: 0, remaining: await getPendingSyncCount() };
   flushing = true;
   let synced = 0;
@@ -696,10 +745,20 @@ export async function flushOfflineQueue(): Promise<{ synced: number; remaining: 
       else if (isNetworkError(res.error)) {
         offline = true;
         keptMetrics.push(item);
+      } else if ((item.failures ?? 0) + 1 < MAX_METRICS_FAILURES) {
+        // e.g. the login needed renewing: try again next time instead of losing the result
+        console.warn('[sessionService] Session result not uploaded yet:', res.error);
+        keptMetrics.push({ ...item, failures: (item.failures ?? 0) + 1 });
       } else {
         console.warn('[sessionService] Dropping unsyncable metrics:', res.error);
       }
     }
+    // Keep results queued while this upload was running (a session that just finished)
+    const handledMetrics = new Set(metrics.map(metricsKey));
+    const newMetrics = (await readList<PendingMetrics>(PENDING_METRICS_KEY)).filter(
+      (m) => !handledMetrics.has(metricsKey(m))
+    );
+    keptMetrics.push(...newMetrics);
     await writeList(PENDING_METRICS_KEY, keptMetrics);
 
     // Progress last, so a "completed" status lands after its metrics
@@ -728,6 +787,8 @@ export async function flushOfflineQueue(): Promise<{ synced: number; remaining: 
 
     // Synced check-ins change session rosters on the server
     if (synced > 0) invalidateSessionsCache();
+    // A finished session reached the server: history can show it from there now
+    if (keptMetrics.length !== metrics.length + newMetrics.length) notifyLocalResults();
 
     const remaining = keptCheckIns.length + keptMetrics.length + keptProgress.length + added.length;
     setSyncStatus({
@@ -1415,6 +1476,16 @@ export function invalidateAthleteRecordCache(): void {
   athleteRecordCache = null;
 }
 
+/**
+ * Drops everything cached about who is signed in (the athlete record, and the athletes'
+ * real names a coach sees) so a changed name shows right away. Called after profile edits
+ * and on sign-out.
+ */
+export function clearIdentityCache(): void {
+  athleteRecordCache = null;
+  getAthleteRealNames({ force: true }).catch(() => undefined);
+}
+
 export async function getCurrentAthleteRecord(
   options: { force?: boolean } = {}
 ): Promise<AthleteRecord | null> {
@@ -1499,18 +1570,85 @@ export async function saveCompletedSessionMetrics(
     completedAt: string;
     drillBreakdown: unknown[];
     endReason?: string;
+    sprints?: number;
+    accelerations?: number;
+    maxSpeedKmh?: number;
+    highSpeedSeconds?: number;
+    /** Accelerometer PlayerLoad from the watch (AU) */
+    sensorLoadAU?: number;
+    /** Seconds in each wrist orientation */
+    orientationSecs?: { vertical: number; faceUp: number; faceDown: number; side: number } | null;
   },
   athleteId?: number
 ): Promise<{ success: boolean; error?: string; queued?: boolean }> {
-  const res = await insertSessionMetrics(summary, athleteId);
-  if (!res.success && isNetworkError(res.error)) {
-    const resolvedId = athleteId ?? (await getCachedAthlete())?.id;
-    const list = await readList<PendingMetrics>(PENDING_METRICS_KEY);
-    list.push({ summary, athleteId: resolvedId, queuedAt: new Date().toISOString() });
-    await writeList(PENDING_METRICS_KEY, list);
-    return { success: true, queued: true };
-  }
-  return res;
+  // Kept on the phone first, so the result is never lost (app closed mid-upload, no
+  // signal) and history can show it at once; then uploaded straight away
+  const resolvedId = athleteId ?? (await getCachedAthlete())?.id;
+  const item: PendingMetrics = { summary, athleteId: resolvedId, queuedAt: new Date().toISOString() };
+  const list = await readList<PendingMetrics>(PENDING_METRICS_KEY);
+  await writeList(PENDING_METRICS_KEY, [...list.filter((m) => metricsKey(m) !== metricsKey(item)), item]);
+  setSyncStatus({ pending: await getPendingSyncCount() });
+  notifyLocalResults();
+
+  await flushOfflineQueue().catch(() => undefined);
+  const stillQueued = (await readList<PendingMetrics>(PENDING_METRICS_KEY)).some(
+    (m) => metricsKey(m) === metricsKey(item)
+  );
+  notifyLocalResults();
+  return stillQueued ? { success: true, queued: true } : { success: true };
+}
+
+// ─── Results not on the server yet ───────────────────────────
+
+const localResultListeners = new Set<() => void>();
+
+/** Called when a finished session is saved on the phone or reaches the server. */
+export function subscribeLocalResults(l: () => void): () => void {
+  localResultListeners.add(l);
+  return () => {
+    localResultListeners.delete(l);
+  };
+}
+
+function notifyLocalResults() {
+  localResultListeners.forEach((l) => l());
+}
+
+/**
+ * This athlete's finished sessions still waiting to upload (newest first), shaped like
+ * history records, so history shows them right after the session instead of nothing.
+ */
+export async function getPendingSessionResults(athleteId?: number): Promise<SessionMetricRecord[]> {
+  const list = await readList<PendingMetrics>(PENDING_METRICS_KEY);
+  return list
+    .filter((m) => athleteId == null || m.athleteId == null || Number(m.athleteId) === Number(athleteId))
+    .map((m, i) => {
+      const s = m.summary;
+      return {
+        id: -1 - i,
+        sessionId: /^\d+$/.test(String(s.sessionId)) ? Number(s.sessionId) : null,
+        sessionTitle: s.sessionTitle || 'Training session',
+        playerLoadAU: Number(s.playerLoadAU) || 0,
+        sessionRpe: s.sessionRpe ?? null,
+        totalSeconds: Number(s.totalSeconds) || 0,
+        steps: Number(s.steps) || 0,
+        meters: Number(s.meters) || 0,
+        jumps: Number(s.jumps) || 0,
+        avgHeartRate: Number(s.avgHeartRate) || 0,
+        maxHeartRate: Number(s.maxHeartRate) || 0,
+        caloriesBurned: Number(s.caloriesBurned) || 0,
+        watchName: s.watchName || '',
+        completedAt: s.completedAt,
+        sprints: numOrNull(s.sprints),
+        accelerations: numOrNull(s.accelerations),
+        maxSpeedKmh: numOrNull(s.maxSpeedKmh),
+        hrRecovery: hrRecoveryOf(s.drillBreakdown as any[]),
+        watchLoadAU: numOrNull(s.sensorLoadAU),
+        orientationSecs: s.orientationSecs ?? null,
+        pending: true,
+      };
+    })
+    .sort((a, b) => b.completedAt.localeCompare(a.completedAt));
 }
 
 /**
@@ -1537,6 +1675,21 @@ async function insertSessionMetrics(
       }
     }
 
+    // Already there? (an earlier upload got through but its answer was lost on a weak
+    // connection): don't save the same run twice
+    if (resolvedAthleteId && summary.completedAt) {
+      const { data: existing, error: lookupError } = await supabase
+        .from('tbl_session_metrics')
+        .select('id')
+        .eq('athlete_id', resolvedAthleteId)
+        .eq('completed_at', summary.completedAt)
+        .limit(1);
+      if (lookupError && isNetworkError(lookupError.message)) {
+        return { success: false, error: lookupError.message };
+      }
+      if (existing && existing.length > 0) return { success: true };
+    }
+
     const row: Record<string, unknown> = {
       session_id: validSessionId,
       athlete_id: resolvedAthleteId ?? null,
@@ -1559,9 +1712,18 @@ async function insertSessionMetrics(
     const optional: Record<string, unknown> = {
       session_rpe: summary.sessionRpe ?? null,
       end_reason: summary.endReason ?? null,
+      // supabase_movement_metrics.sql
+      sprints: summary.sprints ?? null,
+      accelerations: summary.accelerations ?? null,
+      max_speed_kmh: summary.maxSpeedKmh ?? null,
+      high_speed_seconds: summary.highSpeedSeconds ?? null,
+      // supabase_watch_sensors.sql
+      watch_load_au: summary.sensorLoadAU ?? null,
+      orientation: summary.orientationSecs ?? null,
     };
+    const optionalCount = Object.keys(optional).length;
     let { error } = await supabase.from('tbl_session_metrics').insert({ ...row, ...optional });
-    for (let i = 0; error && i < 2; i++) {
+    for (let i = 0; error && i < optionalCount; i++) {
       const message = error.message ?? '';
       const missing = Object.keys(optional).find((k) => message.includes(k));
       if (!missing) break;
@@ -1595,7 +1757,21 @@ export interface SessionMetricRecord {
   caloriesBurned: number;
   watchName: string;
   completedAt: string;
+  /** Movement analytics; null on sessions recorded before sprint detection */
+  sprints: number | null;
+  accelerations: number | null;
+  maxSpeedKmh: number | null;
+  /** Average heart-rate drop after drills (bpm), from the drill breakdown */
+  hrRecovery: number | null;
+  /** Accelerometer PlayerLoad from the watch (AU) */
+  watchLoadAU: number | null;
+  /** Seconds in each wrist orientation (null on older sessions) */
+  orientationSecs: { vertical: number; faceUp: number; faceDown: number; side: number } | null;
+  /** Saved on this phone, not uploaded yet (no / weak signal) */
+  pending?: boolean;
 }
+
+const numOrNull = (v: unknown): number | null => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
 
 /**
  * Fetches the current athlete's completed sessions from tbl_session_metrics (newest first).
@@ -1635,6 +1811,12 @@ export async function fetchAthleteSessionHistory(
         caloriesBurned: Number(r.calories_burned) || 0,
         watchName: r.watch_name || '',
         completedAt: r.completed_at || r.created_at,
+        sprints: numOrNull(r.sprints),
+        accelerations: numOrNull(r.accelerations),
+        maxSpeedKmh: numOrNull(r.max_speed_kmh),
+        hrRecovery: hrRecoveryOf(Array.isArray(r.drill_breakdown) ? r.drill_breakdown : []),
+        watchLoadAU: numOrNull(r.watch_load_au),
+        orientationSecs: r.orientation ?? null,
       })),
     };
   } catch (err: any) {

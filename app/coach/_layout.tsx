@@ -1,26 +1,29 @@
 import { router, Tabs } from 'expo-router';
 import React, { useEffect } from 'react';
-import { Platform } from 'react-native';
-import { Icon, useTheme } from 'react-native-paper';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { createNavigationBar, tabScreenOptions } from '@/components/ui/NavigationBar';
+import { useReducedMotion } from 'react-native-reanimated';
 
 import { registerCoachPushNotifications, startCoachLiveAlerts } from '@/lib/coachLive';
 import { consentUserId, hasConsented, whenConsented } from '@/lib/privacyConsent';
 import { listenForNotificationTaps } from '@/lib/pushNotifications';
 
+const CoachNavBar = createNavigationBar([
+  { name: 'home', label: 'Home', icon: 'home-outline', activeIcon: 'home' },
+  { name: 'athletes', label: 'Athletes', icon: 'account-group-outline', activeIcon: 'account-group' },
+  { name: 'sessions', label: 'Sessions', icon: 'calendar-blank-outline', activeIcon: 'calendar' },
+  { name: 'analytics', label: 'Analytics', icon: 'chart-box-outline', activeIcon: 'chart-box' },
+  { name: 'profile', label: 'Profile', icon: 'account-circle-outline', activeIcon: 'account-circle' },
+]);
+
 /**
  * Coach tab layout with Material 3 bottom navigation.
  *
- * Tab screens: Home, Athletes, Sessions, Profile
+ * Tab screens: Home, Athletes, Analytics, Sessions, Profile
  * Stack screens (add-session) are accessible via navigation
  * from within tab screens but hidden from the tab bar.
  */
 export default function CoachLayout() {
-  const theme = useTheme();
-  const insets = useSafeAreaInsets();
-
-  const TAB_BAR_HEIGHT = 68;
-
+  const reduceMotion = useReducedMotion();
   // Live alerts: athlete started / finished / left the venue / not verified. Pushed by the
   // database when the app is closed; from realtime while it's open. Taps open the monitor.
   // Starts only once the coach has agreed to the privacy notice; until then the coach is
@@ -50,64 +53,33 @@ export default function CoachLayout() {
     };
   }, []);
 
+  // Back follows the order screens were opened (e.g. Athletes -> athlete detail -> back
+  // returns to Athletes), instead of always jumping to the first tab
   return (
     <Tabs
-      screenOptions={{
-        headerShown: false,
-        tabBarActiveTintColor: theme.colors.primary,
-        tabBarInactiveTintColor: theme.colors.onSurfaceVariant,
-        tabBarStyle: {
-          backgroundColor: theme.colors.elevation.level2,
-          borderTopWidth: 0,
-          elevation: 0,
-          height: Platform.OS === 'ios' ? 88 : TAB_BAR_HEIGHT + insets.bottom,
-          paddingBottom: Platform.OS === 'ios' ? 28 : insets.bottom + 10,
-          paddingTop: 8,
-        },
-        tabBarLabelStyle: {
-          fontSize: 12,
-          fontWeight: '600',
-        },
-        tabBarItemStyle: {
-          gap: 4,
-        },
-      }}
+      backBehavior="history"
+      tabBar={(props) => <CoachNavBar {...props} />}
+      screenOptions={tabScreenOptions(reduceMotion)}
     >
       <Tabs.Screen
         name="home"
-        options={{
-          title: 'Home',
-          tabBarIcon: ({ color, size }) => (
-            <Icon source="home" size={size ?? 24} color={color} />
-          ),
-        }}
+        options={{ title: 'Home' }}
       />
       <Tabs.Screen
         name="athletes"
-        options={{
-          title: 'Athletes',
-          tabBarIcon: ({ color, size }) => (
-            <Icon source="account-group-outline" size={size ?? 24} color={color} />
-          ),
-        }}
+        options={{ title: 'Athletes' }}
+      />
+      <Tabs.Screen
+        name="analytics"
+        options={{ title: 'Analytics' }}
       />
       <Tabs.Screen
         name="sessions"
-        options={{
-          title: 'Sessions',
-          tabBarIcon: ({ color, size }) => (
-            <Icon source="calendar-blank-outline" size={size ?? 24} color={color} />
-          ),
-        }}
+        options={{ title: 'Sessions' }}
       />
       <Tabs.Screen
         name="profile"
-        options={{
-          title: 'Profile',
-          tabBarIcon: ({ color, size }) => (
-            <Icon source="account-circle-outline" size={size ?? 24} color={color} />
-          ),
-        }}
+        options={{ title: 'Profile' }}
       />
       {/* Hide utility screens from tab bar but keep them navigable */}
       <Tabs.Screen

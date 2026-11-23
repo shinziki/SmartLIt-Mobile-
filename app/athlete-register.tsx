@@ -17,6 +17,7 @@ import {
 } from 'react-native';
 import {
     Avatar,
+    IconButton,
     Button,
     Menu,
     Modal,
@@ -206,25 +207,16 @@ export default function AthleteRegisterScreen() {
                     showsVerticalScrollIndicator={false}
                 >
                     {/* ─── Branding Section ─── */}
-                    <View style={styles.brandingSection}>
-                        <Avatar.Icon
-                            size={72}
-                            icon="account"
-                            style={{ backgroundColor: theme.colors.primary }}
-                            color={theme.colors.onPrimary}
-                        />
-                        <Text
-                            variant="headlineMedium"
-                            style={[styles.appTitle, { color: theme.colors.onBackground }]}
-                        >
-                            SmartAthlete
-                        </Text>
-                        <Text
-                            variant="bodyMedium"
-                            style={{ color: theme.colors.onSurfaceVariant }}
-                        >
-                            EVSU Ormoc · Athletic Management
-                        </Text>
+                    {router.canGoBack() && (
+                      <IconButton icon="arrow-left" onPress={() => router.back()} accessibilityLabel="Back" style={{ marginLeft: -12, marginBottom: 8 }} />
+                    )}
+                    <View style={[styles.brandingSection, { alignItems: 'flex-start', marginBottom: 24 }]}>
+                      <Avatar.Icon
+                        size={64}
+                        icon="account-plus-outline"
+                        style={{ backgroundColor: theme.colors.primaryContainer }}
+                        color={theme.colors.onPrimaryContainer}
+                      />
                     </View>
 
                     {/* ─── Form Section ─── */}
@@ -233,13 +225,13 @@ export default function AthleteRegisterScreen() {
                             variant="headlineSmall"
                             style={[styles.formTitle, { color: theme.colors.onBackground }]}
                         >
-                            Athlete Register
+                            Create your account
                         </Text>
                         <Text
                             variant="bodyMedium"
                             style={[styles.formSubtitle, { color: theme.colors.onSurfaceVariant }]}
                         >
-                            Create your athlete credentials
+                            You’ll use these to sign in as an athlete
                         </Text>
 
                         {/* First Name Input */}
@@ -559,7 +551,7 @@ const styles = StyleSheet.create({
         flex: 1,
     },
     formTitle: {
-        fontWeight: '600',
+        fontWeight: '400',
         marginBottom: 4,
     },
     formSubtitle: {

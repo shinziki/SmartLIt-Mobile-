@@ -10,6 +10,7 @@ export type DrillCategory =
   | 'Running'
   | 'Strength'
   | 'Jumping'
+  | 'Plyometrics'
   | 'Agility'
   | 'Cool-down';
 
@@ -18,6 +19,7 @@ export const DRILL_CATEGORIES: DrillCategory[] = [
   'Running',
   'Strength',
   'Jumping',
+  'Plyometrics',
   'Agility',
   'Cool-down',
 ];
@@ -146,6 +148,7 @@ export const REGIME_DEFAULT_METRICS: Record<DrillCategory, MetricType[]> = {
   Running: ['distance', 'speed', 'heartRate'],
   Strength: ['reps', 'heartRate', 'playerLoad'],
   Jumping: ['jumps', 'heartRate', 'playerLoad'],
+  Plyometrics: ['jumps', 'heartRate', 'playerLoad'],
   Agility: ['steps', 'distance', 'playerLoad'],
   'Cool-down': ['recovery', 'heartRate'],
 };
@@ -191,6 +194,14 @@ export const REGIME_GUIDES: Record<DrillCategory, RegimeGuide> = {
     badgeColor: '#6A1B9A',
     badgeBg: '#E1BEE7',
     icon: 'human-male-height',
+  },
+  Plyometrics: {
+    title: 'Plyometrics',
+    primaryReadingLabel: 'Jumps & Ground Contact',
+    targetGuidance: 'Every jump must be a real one: hops and bounds rebound straight off the ground, standing jumps are all-out, box and depth jumps use a real box. Jumps count in sets of 3 or more, once your heart rate rises.',
+    badgeColor: '#BE185D',
+    badgeBg: '#FCE7F3',
+    icon: 'lightning-bolt',
   },
   Agility: {
     title: 'Agility',

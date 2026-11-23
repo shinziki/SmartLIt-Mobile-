@@ -73,7 +73,8 @@ BEGIN
             WHEN NEW.venue_name IS NOT NULL THEN ' · 📍 ' || NEW.venue_name
             ELSE '' END;
 
-  -- Expo accepts up to 100 messages per request
+  -- One request per phone: Expo rejects a whole request whose tokens belong to different
+  -- Expo projects (an old build still registered), so one stale phone would block all
   FOR batch IN
     SELECT jsonb_agg(jsonb_build_object(
              'to', token,
@@ -85,7 +86,7 @@ BEGIN
              'data', jsonb_build_object('type', 'new_session', 'sessionId', NEW.id)
            ))
     FROM (
-      SELECT token, (row_number() OVER (ORDER BY token) - 1) / 100 AS chunk
+      SELECT token, row_number() OVER (ORDER BY token) AS chunk  -- one phone per request: Expo rejects a request mixing tokens of different Expo projects
       FROM public.tbl_push_tokens
       WHERE athlete_id IS NOT NULL
     ) t

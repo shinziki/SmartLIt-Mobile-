@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { Linking, StyleSheet, View } from 'react-native';
-import { Button, Icon, Surface, Text } from 'react-native-paper';
+import { Linking } from 'react-native';
+
+import { Banner } from '@/components/ui/m3';
 
 import { PushStatus, registerForPushNotifications, subscribePushStatus } from '@/lib/pushNotifications';
 
@@ -20,52 +21,25 @@ export default function PushStatusBanner() {
   };
 
   let text: string;
-  let action: React.ReactNode = null;
+  let action: { label: string; onPress: () => void; loading?: boolean } | undefined;
   switch (status.status) {
     case 'no-permission':
-      text = 'Notifications are off, so you won’t hear about new sessions while the app is closed.';
-      action = (
-        <Button compact mode="contained-tonal" onPress={() => Linking.openSettings()}>
-          Turn on
-        </Button>
-      );
+      text = 'Turn on notifications to hear about new sessions.';
+      action = { label: 'Turn on', onPress: () => Linking.openSettings() };
       break;
     case 'failed':
-      text = 'This phone isn’t registered for session notifications yet.';
-      action = (
-        <Button compact mode="contained-tonal" loading={retrying} disabled={retrying} onPress={retry}>
-          Retry
-        </Button>
-      );
+      text = 'Session notifications aren’t set up on this phone yet.';
+      action = { label: 'Retry', onPress: retry, loading: retrying };
       break;
     case 'unavailable':
       // An app-build problem (Firebase not set up), not something the athlete can fix:
       // only shown in development builds
       if (!__DEV__) return null;
-      text = `Push notifications aren’t set up in this build (add google-services.json and rebuild). ${status.detail ?? ''}`;
+      text = `Push notifications aren’t set up in this build. ${status.detail ?? ''}`;
       break;
     default:
       return null;
   }
 
-  return (
-    <Surface style={styles.banner} elevation={0}>
-      <Icon source="bell-off-outline" size={20} color="#92400E" />
-      <Text style={styles.text}>{text}</Text>
-      {action ? <View>{action}</View> : null}
-    </Surface>
-  );
+  return <Banner icon="bell-off-outline" tone="warn" text={text} action={action} />;
 }
-
-const styles = StyleSheet.create({
-  banner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    backgroundColor: '#FEF3C7',
-    borderRadius: 14,
-    padding: 12,
-    marginBottom: 12,
-  },
-  text: { flex: 1, color: '#78350F', fontSize: 13 },
-});

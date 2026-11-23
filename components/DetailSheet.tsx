@@ -51,13 +51,13 @@ export default function DetailSheet({ content, onClose }: { content: DetailConte
       <View
         style={[
           styles.sheet,
-          { backgroundColor: theme.colors.surface, paddingBottom: Math.max(insets.bottom, 12) + 8 },
+          { backgroundColor: theme.colors.elevation.level1, paddingBottom: Math.max(insets.bottom, 12) + 8 },
         ]}
       >
         <View style={[styles.handle, { backgroundColor: theme.colors.outlineVariant }]} />
         <View style={styles.header}>
-          <View style={[styles.iconWrap, { backgroundColor: theme.colors.primaryContainer }]}>
-            <Icon source={content.icon} size={22} color={theme.colors.primary} />
+          <View style={[styles.iconWrap, { backgroundColor: theme.colors.secondaryContainer }]}>
+            <Icon source={content.icon} size={22} color={theme.colors.onSecondaryContainer} />
           </View>
           <Text variant="titleLarge" style={[styles.title, { color: theme.colors.onSurface }]} numberOfLines={2}>
             {content.title}
@@ -70,7 +70,7 @@ export default function DetailSheet({ content, onClose }: { content: DetailConte
         <ScrollView contentContainerStyle={{ paddingBottom: 8 }} showsVerticalScrollIndicator={false}>
           {content.value !== undefined && (
             <View style={styles.hero}>
-              <Text variant="displaySmall" style={{ fontWeight: '800', color: content.valueColor ?? theme.colors.onSurface }}>
+              <Text variant="displaySmall" style={{ fontWeight: '700', color: content.valueColor ?? theme.colors.onSurface }}>
                 {content.value}
               </Text>
               {content.caption ? (
@@ -83,8 +83,8 @@ export default function DetailSheet({ content, onClose }: { content: DetailConte
 
           {content.sections.map((s) => (
             <View key={s.title} style={styles.section}>
-              <Text variant="labelLarge" style={[styles.sectionTitle, { color: theme.colors.onSurfaceVariant }]}>
-                {s.title.toUpperCase()}
+              <Text variant="titleSmall" style={[styles.sectionTitle, { color: theme.colors.primary }]}>
+                {s.title}
               </Text>
               {s.rows && s.rows.length > 0
                 ? s.rows.map((r, i) => (
@@ -110,7 +110,7 @@ export default function DetailSheet({ content, onClose }: { content: DetailConte
                         ) : null}
                       </View>
                       {r.value ? (
-                        <Text variant="bodyMedium" style={{ color: r.color ?? theme.colors.onSurface, fontWeight: '800' }}>
+                        <Text variant="bodyMedium" style={{ color: r.color ?? theme.colors.onSurface, fontWeight: '700' }}>
                           {r.value}
                         </Text>
                       ) : null}
@@ -137,8 +137,8 @@ export default function DetailSheet({ content, onClose }: { content: DetailConte
               onClose();
               content.action!.onPress();
             }}
-            style={{ marginTop: 8, borderRadius: 12 }}
-            contentStyle={{ height: 46 }}
+            style={{ marginTop: 8 }}
+            contentStyle={{ height: 48 }}
           >
             {content.action.label}
           </Button>
@@ -148,15 +148,15 @@ export default function DetailSheet({ content, onClose }: { content: DetailConte
   );
 }
 
-/** Small "Tap for details" hint shown on clickable cards. */
-export function TapHint({ label = 'Details' }: { label?: string }) {
+/**
+ * Affordance for tappable cards. Kept as a quiet chevron only: cards already show a
+ * ripple when pressed, so a "Details" label on every card was visual noise.
+ */
+export function TapHint(_: { label?: string }) {
   const theme = useTheme();
   return (
     <View style={styles.hint}>
-      <Text variant="labelSmall" style={{ color: theme.colors.primary, fontWeight: '700' }}>
-        {label}
-      </Text>
-      <Icon source="chevron-right" size={14} color={theme.colors.primary} />
+      <Icon source="chevron-right" size={18} color={theme.colors.onSurfaceVariant} />
     </View>
   );
 }
@@ -169,18 +169,18 @@ const styles = StyleSheet.create({
     right: 0,
     bottom: 0,
     maxHeight: '85%',
-    borderTopLeftRadius: 24,
-    borderTopRightRadius: 24,
+    borderTopLeftRadius: 28,
+    borderTopRightRadius: 28,
     paddingHorizontal: 18,
     paddingTop: 8,
   },
   handle: { alignSelf: 'center', width: 40, height: 4, borderRadius: 2, marginBottom: 10 },
   header: { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 6 },
-  iconWrap: { width: 38, height: 38, borderRadius: 12, alignItems: 'center', justifyContent: 'center' },
-  title: { flex: 1, fontWeight: '800' },
+  iconWrap: { width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center' },
+  title: { flex: 1, fontWeight: '600' },
   hero: { alignItems: 'center', paddingVertical: 12, gap: 2 },
-  section: { marginTop: 14 },
-  sectionTitle: { fontWeight: '700', letterSpacing: 0.8, marginBottom: 6 },
-  row: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 9 },
-  hint: { flexDirection: 'row', alignItems: 'center', alignSelf: 'flex-start', marginTop: 4 },
+  section: { marginTop: 20 },
+  sectionTitle: { fontWeight: '600', marginBottom: 4 },
+  row: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 10, minHeight: 48 },
+  hint: { position: 'absolute', top: 12, right: 12 },
 });

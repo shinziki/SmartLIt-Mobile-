@@ -2,15 +2,12 @@ import React from 'react';
 import { StyleSheet, View } from 'react-native';
 import { Card, Divider, IconButton, List, Text, useTheme } from 'react-native-paper';
 
-/** Small uppercase label shown above a group of menu rows. */
+/** Small label shown above a group of menu rows. */
 export function GroupLabel({ children }: { children: string }) {
   const theme = useTheme();
   return (
-    <Text
-      variant="labelMedium"
-      style={[styles.groupLabel, { color: theme.colors.onSurfaceVariant }]}
-    >
-      {children.toUpperCase()}
+    <Text variant="titleSmall" style={[styles.groupLabel, { color: theme.colors.primary }]}>
+      {children}
     </Text>
   );
 }
@@ -22,7 +19,7 @@ export function MenuGroup({ label, children }: { label?: string; children: React
   return (
     <View style={styles.groupWrap}>
       {label ? <GroupLabel>{label}</GroupLabel> : null}
-      <Card mode="elevated" style={{ borderRadius: 24, backgroundColor: theme.colors.elevation.level1 }}>
+      <Card mode="contained" style={{ borderRadius: 16, backgroundColor: theme.colors.elevation.level2 }}>
         <Card.Content style={styles.groupContent}>
           {rows.map((row, i) => (
             <React.Fragment key={i}>
@@ -66,13 +63,8 @@ export function SectionHeader({ title, onBack }: { title: string; onBack: () => 
   const theme = useTheme();
   return (
     <View style={styles.sectionHeader}>
-      <IconButton
-        icon="arrow-left"
-        mode="contained-tonal"
-        onPress={onBack}
-        accessibilityLabel="Back to profile"
-      />
-      <Text variant="headlineSmall" style={{ color: theme.colors.onBackground, fontWeight: '700' }}>
+      <IconButton icon="arrow-left" onPress={onBack} accessibilityLabel="Back to profile" style={{ marginLeft: -8 }} />
+      <Text variant="titleLarge" style={{ color: theme.colors.onSurface, fontWeight: '600' }}>
         {title}
       </Text>
     </View>
@@ -81,9 +73,9 @@ export function SectionHeader({ title, onBack }: { title: string; onBack: () => 
 
 const styles = StyleSheet.create({
   groupWrap: { gap: 8 },
-  groupLabel: { letterSpacing: 0.8, fontWeight: '700', marginLeft: 8 },
-  groupContent: { paddingVertical: 4, paddingHorizontal: 4 },
+  groupLabel: { fontWeight: '600', marginLeft: 16 },
+  groupContent: { paddingVertical: 0, paddingHorizontal: 0 },
   row: { paddingVertical: 8 },
-  sectionHeader: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 4 },
+  sectionHeader: { flexDirection: 'row', alignItems: 'center', gap: 4, minHeight: 56 },
 });
 

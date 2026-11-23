@@ -1,9 +1,12 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
+
 import { getAthleteRealNames, realNameOr } from './athleteNames';
 import { supabase } from '@/lib/supabase';
 import * as ImagePicker from 'expo-image-picker';
 
 import { checkSingleFace } from '@/lib/faceMatch';
-import { maskFullName } from '@/lib/privacy';
+import { emailHash, maskFullName } from '@/lib/privacy';
+import { getSavedCoachEmail } from './coachSession';
 
 const BUCKET = 'avatars';
 
@@ -12,15 +15,75 @@ function publicUrl(path: string, version: string): string {
   return `${data.publicUrl}?v=${encodeURIComponent(version)}`;
 }
 
-/** Returns the public URL of the user's profile photo, or null if none is set. */
+const PHOTO_URL_KEY = '@smartathlete_photo_url_v1:';
+
+/**
+ * Returns the public URL of the user's profile photo, or null if none is set. The last
+ * known URL is kept on the phone, so a slow or failed lookup still shows the photo.
+ */
 export async function getProfilePhotoUrl(userId: string): Promise<string | null> {
-  const { data, error } = await supabase
-    .from('tbl_profile_photos')
-    .select('storage_path, updated_at')
-    .eq('user_id', userId)
-    .maybeSingle();
-  if (error || !data) return null;
-  return publicUrl(data.storage_path, data.updated_at);
+  try {
+    const { data, error } = await supabase
+      .from('tbl_profile_photos')
+      .select('storage_path, updated_at')
+      .eq('user_id', userId)
+      .maybeSingle();
+    if (error) throw error;
+    const url = data ? publicUrl(data.storage_path, data.updated_at) : null;
+    if (url) await AsyncStorage.setItem(PHOTO_URL_KEY + userId, url).catch(() => undefined);
+    else await AsyncStorage.removeItem(PHOTO_URL_KEY + userId).catch(() => undefined);
+    return url;
+  } catch {
+    // Couldn't check: show the photo we had
+    return AsyncStorage.getItem(PHOTO_URL_KEY + userId).catch(() => null);
+  }
+}
+
+const COACH_PHOTO_KEY = PHOTO_URL_KEY + 'coach';
+
+/**
+ * The signed-in coach's photo. Uses the Auth login when there is one; otherwise (sign-in
+ * to Supabase Auth failed, e.g. an out-of-sync password) looks it up by the coach's saved email
+ * (profile_photo_for_email_hash, supabase_coach_photo.sql). Falls back to the last known URL.
+ */
+export async function getCoachPhotoUrl(): Promise<string | null> {
+  let email: string | null = null;
+  try {
+    const { data } = await supabase.auth.getSession();
+    const user = data.session?.user;
+    if (user?.id) {
+      const url = await getProfilePhotoUrl(user.id);
+      if (url) {
+        await AsyncStorage.setItem(COACH_PHOTO_KEY, url).catch(() => undefined);
+        return url;
+      }
+    }
+    email = user?.email ?? (await getSavedCoachEmail());
+  } catch {}
+  if (!email) return getCachedCoachPhotoUrl();
+  try {
+    const hash = /^[0-9a-f]{64}$/.test(email.trim()) ? email.trim() : emailHash(email);
+    const { data, error } = await supabase.rpc('profile_photo_for_email_hash', { p_email_hash: hash });
+    if (error) throw error;
+    const row = Array.isArray(data) ? data[0] : data;
+    const url = row?.storage_path ? publicUrl(row.storage_path, row.updated_at) : null;
+    if (url) await AsyncStorage.setItem(COACH_PHOTO_KEY, url).catch(() => undefined);
+    else await AsyncStorage.removeItem(COACH_PHOTO_KEY).catch(() => undefined);
+    return url;
+  } catch (err: any) {
+    console.warn('[profilePhoto] Coach photo lookup failed:', err?.message ?? err);
+    return getCachedCoachPhotoUrl();
+  }
+}
+
+/** The coach photo remembered on this phone (instant, offline), or null. */
+export async function getCachedCoachPhotoUrl(): Promise<string | null> {
+  return AsyncStorage.getItem(COACH_PHOTO_KEY).catch(() => null);
+}
+
+/** The photo URL remembered on this phone (instant, offline), or null. */
+export async function getCachedProfilePhotoUrl(userId: string): Promise<string | null> {
+  return AsyncStorage.getItem(PHOTO_URL_KEY + userId).catch(() => null);
 }
 
 /** Profile photo URLs for several users at once (coach roster), keyed by user id. */

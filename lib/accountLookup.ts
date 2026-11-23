@@ -68,3 +68,34 @@ export async function loginEmailForUsername(
   if (typeof data === 'string' && data) return data;
   return rowEmail && rowEmail.includes('@') && !isMaskedEmail(rowEmail) ? rowEmail.trim() : null;
 }
+
+/**
+ * Signs in to Supabase Auth. The app's account table is the source of truth for the
+ * password: if Auth refuses (account never confirmed, or the password was reset in the
+ * app only), sa_sync_auth_login (supabase_login_sync.sql) checks the password against
+ * the table, copies it to Auth and confirms the account, then this signs in again.
+ * Returns the Auth error that remains, or null when signed in.
+ */
+export async function signInWithAccountPassword(
+  role: 'athlete' | 'coach',
+  login: string,
+  email: string,
+  password: string
+): Promise<{ message: string } | null> {
+  const first = await supabase.auth.signInWithPassword({ email, password });
+  if (!first.error) return null;
+
+  const { data: synced, error: syncError } = await supabase.rpc('sa_sync_auth_login', {
+    p_role: role,
+    p_login: login.trim(),
+    p_password: password,
+  });
+  if (syncError) {
+    console.warn('[accountLookup] Could not resync the Auth login:', syncError.message);
+    return first.error;
+  }
+  if (synced !== true) return first.error;
+
+  const retry = await supabase.auth.signInWithPassword({ email, password });
+  return retry.error ?? null;
+}

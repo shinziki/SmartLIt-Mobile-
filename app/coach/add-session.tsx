@@ -108,6 +108,13 @@ export default function AddSessionScreen() {
   // Venue name that was filled in automatically (from the GPS button) - don't re-geocode it
   const autoFilledNameRef = useRef<string | null>(null);
 
+  // Who is creating the session: looked up while the form is filled in, so Save only
+  // has to send the session itself
+  const coachRecordRef = useRef<ReturnType<typeof getCurrentCoachRecord> | null>(null);
+  useEffect(() => {
+    coachRecordRef.current = getCurrentCoachRecord();
+  }, []);
+
   // When the coach types a venue name, move the map pin to that place
   useEffect(() => {
     const name = venueName.trim();
@@ -167,6 +174,9 @@ export default function AddSessionScreen() {
             name: d.name,
             durationMinutes: d.durationMinutes,
             category: normalizeCategory(d.category),
+            sets: d.sets,
+            reps: d.reps,
+            restSeconds: d.restSeconds,
             // Drills from a drill type that no longer exists can't be picked again
             workouts:
               normalizeCategory(d.category) === d.category
@@ -262,8 +272,18 @@ export default function AddSessionScreen() {
           { text: 'OK', onPress: () => router.back() },
         ]);
       } else {
-        const coach = await getCurrentCoachRecord();
-        await createSession({ ...details, coachId: coach?.id, coachName: coach?.fullName });
+        // Looked up when the form opened; asked again only if that didn't work
+        const coach = (await coachRecordRef.current?.catch(() => null)) ?? (await getCurrentCoachRecord());
+        const created = await createSession({ ...details, coachId: coach?.id, coachName: coach?.fullName });
+        if (String(created.id).startsWith('local-')) {
+          // The server couldn't be reached: athletes won't see it yet
+          Alert.alert(
+            'Saved on this phone only',
+            "The server couldn't be reached, so athletes can't see this session yet. Check your internet connection, then create it again.",
+            [{ text: 'OK', onPress: () => router.back() }]
+          );
+          return;
+        }
         Alert.alert('Session Created', 'Upcoming session has been saved successfully!', [
           { text: 'OK', onPress: () => router.back() },
         ]);
@@ -318,10 +338,10 @@ export default function AddSessionScreen() {
         >
           {/* ═══ SESSION DETAILS ═══ */}
           <Text
-            variant="labelLarge"
-            style={[styles.sectionLabel, { color: theme.colors.onSurfaceVariant }]}
+            variant="titleMedium"
+            style={[styles.sectionLabel, { color: theme.colors.primary }]}
           >
-            SESSION DETAILS
+            Session details
           </Text>
 
           <TextInput
@@ -335,10 +355,10 @@ export default function AddSessionScreen() {
 
           {/* ═══ SESSION TYPE ═══ */}
           <Text
-            variant="labelLarge"
-            style={[styles.sectionLabel, { color: theme.colors.onSurfaceVariant }]}
+            variant="titleMedium"
+            style={[styles.sectionLabel, { color: theme.colors.primary }]}
           >
-            SESSION TYPE
+            Session type
           </Text>
 
           <SegmentedButtons
@@ -350,10 +370,10 @@ export default function AddSessionScreen() {
 
           {/* ═══ SCHEDULE ═══ */}
           <Text
-            variant="labelLarge"
-            style={[styles.sectionLabel, { color: theme.colors.onSurfaceVariant }]}
+            variant="titleMedium"
+            style={[styles.sectionLabel, { color: theme.colors.primary }]}
           >
-            SCHEDULE
+            Schedule
           </Text>
 
           {/* Date Picker */}
@@ -443,10 +463,10 @@ export default function AddSessionScreen() {
 
           {/* ═══ LOCATION ═══ */}
           <Text
-            variant="labelLarge"
-            style={[styles.sectionLabel, { color: theme.colors.onSurfaceVariant }]}
+            variant="titleMedium"
+            style={[styles.sectionLabel, { color: theme.colors.primary }]}
           >
-            LOCATION
+            Location
           </Text>
 
           {/* Location Type Toggle */}
@@ -546,10 +566,10 @@ export default function AddSessionScreen() {
 
           {/* ═══ TRAINING REGIME (DRILLS) ═══ */}
           <Text
-            variant="labelLarge"
-            style={[styles.sectionLabel, { color: theme.colors.onSurfaceVariant }]}
+            variant="titleMedium"
+            style={[styles.sectionLabel, { color: theme.colors.primary }]}
           >
-            TRAINING REGIME (DRILLS)
+            Drills
           </Text>
 
           <DrillsEditor drills={drills} onChangeDrills={setDrills} />
@@ -617,8 +637,7 @@ const styles = StyleSheet.create({
 
   // ─── Section Labels ───
   sectionLabel: {
-    fontWeight: '700',
-    letterSpacing: 0.8,
+    fontWeight: '600',
     marginTop: 20,
     marginBottom: 12,
   },

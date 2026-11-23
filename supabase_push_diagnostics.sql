@@ -36,18 +36,23 @@ SELECT extname, extversion FROM pg_extension WHERE extname = 'pg_net';
 -- 5. Send a test push right now to every athlete phone (close the app first).
 --    Then run query 3 again: "status":"ok" means Expo + Firebase accepted it, so if the
 --    phone shows nothing, the phone itself is holding it back (see the phone checklist).
-SELECT net.http_post(
+--    One request per phone: Expo rejects a request that mixes phones from different Expo
+--    projects (PUSH_TOO_MANY_EXPERIENCE_IDS), e.g. after switching Expo accounts.
+SELECT left(token, 30) || '…' AS token, net.http_post(
   url := 'https://exp.host/--/api/v2/push/send',
-  body := (
-    SELECT jsonb_agg(jsonb_build_object(
+  body := jsonb_build_array(jsonb_build_object(
       'to', token,
       'title', 'Test notification',
       'body', 'If you see this, push notifications work.',
       'sound', 'default',
       'priority', 'high',
       'channelId', 'session-alerts'
-    ))
-    FROM public.tbl_push_tokens WHERE athlete_id IS NOT NULL
-  ),
+  )),
   headers := jsonb_build_object('Content-Type', 'application/json', 'Accept', 'application/json')
-);
+) AS request_id
+FROM public.tbl_push_tokens WHERE athlete_id IS NOT NULL;
+
+-- 6. Remove phones registered by an old build (another Expo account / project). Query 3
+--    names each token's project ("@account/mobile"); delete those of the old account.
+--    The phone registers again with the new build the next time the app opens.
+--      DELETE FROM public.tbl_push_tokens WHERE token = 'ExponentPushToken[...]';

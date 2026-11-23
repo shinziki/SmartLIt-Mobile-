@@ -55,7 +55,7 @@ export function registerForPushNotifications(): Promise<PushRegistration> {
 
 async function doRegister(): Promise<PushRegistration> {
   if (!(await prepareSessionNotifications())) {
-    return setPushStatus('no-permission', 'Notifications are turned off for SmartAthlete on this phone.');
+    return setPushStatus('no-permission', 'Notifications are turned off for SmartLit on this phone.');
   }
 
   let token: string;
@@ -138,6 +138,9 @@ function routeFor(response: Notifications.NotificationResponse | null): string |
   if (data?.type === 'session_start') return '/athlete/check-in';
   // Coach live alerts (started / finished / left venue / unverified): the live monitor
   if (data?.type === 'coach_live') return '/coach/home';
+  // Training alerts (high load / recovery) and the "wearable sync pending" reminder
+  if (data?.type === 'coach_alert') return '/coach/home';
+  if (data?.type === 'sync_pending' || data?.type === 'athlete_alert') return '/athlete/home';
   return null;
 }
 

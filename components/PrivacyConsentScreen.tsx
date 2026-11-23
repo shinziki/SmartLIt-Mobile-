@@ -96,23 +96,55 @@ const COACH_SECTIONS: Section[] = [
   },
 ];
 
+/** The notice's sections (also shown in coach registration, before the account is made). */
+export function PrivacyNoticeSections({ role }: { role: ConsentRole }) {
+  const theme = useTheme();
+  return (
+    <>
+      {COPY[role].sections.map((s) => (
+        <Surface key={s.title} style={[styles.card, { backgroundColor: theme.colors.elevation.level1 }]} elevation={0}>
+          <View style={styles.cardHeader}>
+            <Icon source={s.icon} size={20} color={theme.colors.primary} />
+            <Text variant="titleSmall" style={{ fontWeight: '800', color: theme.colors.onSurface }}>
+              {s.title}
+            </Text>
+          </View>
+          {s.lines.map((line) => (
+            <View key={line} style={styles.line}>
+              <Text style={{ color: theme.colors.onSurfaceVariant }}>•</Text>
+              <Text variant="bodySmall" style={[styles.lineText, { color: theme.colors.onSurfaceVariant }]}>
+                {line}
+              </Text>
+            </View>
+          ))}
+        </Surface>
+      ))}
+    </>
+  );
+}
+
+/** The two statements the user agrees to (same wording in registration and on this screen). */
+export function consentStatements(role: ConsentRole): { agree: string; second: string } {
+  return { agree: COPY[role].agree, second: COPY[role].second };
+}
+
 const COPY: Record<
   ConsentRole,
   { sections: Section[]; intro: string; agree: string; second: string; next: string; declineBody: string }
 > = {
   athlete: {
     sections: ATHLETE_SECTIONS,
-    intro: 'Before you pair your watch, here is what SmartAthlete records and why.',
-    agree: 'I have read this and agree to SmartAthlete collecting and using my data as described.',
+    intro: 'Before you pair your watch, here is what SmartLit records and why.',
+    agree: 'I have read this and agree to SmartLit collecting and using my data as described.',
     second: 'I am 18 or older, or my parent / guardian has read this and also agrees.',
     next: '/athlete/device-check',
     declineBody:
-      'SmartAthlete needs your consent to record training sessions. You will be signed out; you can sign in again whenever you are ready.',
+      'SmartLit needs your consent to record training sessions. You will be signed out; you can sign in again whenever you are ready.',
   },
   coach: {
     sections: COACH_SECTIONS,
-    intro: 'Before you manage athletes, here is what SmartAthlete records, what you can see, and how to protect it.',
-    agree: 'I have read this and agree to SmartAthlete collecting and using my data as described.',
+    intro: 'Before you manage athletes, here is what SmartLit records, what you can see, and how to protect it.',
+    agree: 'I have read this and agree to SmartLit collecting and using my data as described.',
     second: 'I will keep my athletes’ personal data confidential and use it only for coaching, attendance and safety.',
     next: '/coach/home',
     declineBody:
@@ -178,24 +210,7 @@ export default function PrivacyConsentScreen({ role }: { role: ConsentRole }) {
           </Text>
         </View>
 
-        {copy.sections.map((s) => (
-          <Surface key={s.title} style={[styles.card, { backgroundColor: theme.colors.elevation.level1 }]} elevation={0}>
-            <View style={styles.cardHeader}>
-              <Icon source={s.icon} size={20} color={theme.colors.primary} />
-              <Text variant="titleSmall" style={{ fontWeight: '800', color: theme.colors.onSurface }}>
-                {s.title}
-              </Text>
-            </View>
-            {s.lines.map((line) => (
-              <View key={line} style={styles.line}>
-                <Text style={{ color: theme.colors.onSurfaceVariant }}>•</Text>
-                <Text variant="bodySmall" style={[styles.lineText, { color: theme.colors.onSurfaceVariant }]}>
-                  {line}
-                </Text>
-              </View>
-            ))}
-          </Surface>
-        ))}
+        <PrivacyNoticeSections role={role} />
 
         <TouchableRipple onPress={() => setAgree((v) => !v)} style={styles.check}>
           <View style={styles.checkRow}>

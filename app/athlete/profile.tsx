@@ -1,16 +1,20 @@
 import AppearanceSelector from '@/components/profile/AppearanceSelector';
+import AthleticProfileCard from '@/components/profile/AthleticProfileCard';
+import InjuryHistoryCard from '@/components/profile/InjuryHistoryCard';
+import TrainingGoalsCard from '@/components/profile/TrainingGoalsCard';
 import PersonalInfoCard from '@/components/profile/PersonalInfoCard';
 import ProfileAvatar from '@/components/profile/ProfileAvatar';
 import { MenuGroup, MenuRow, SectionHeader } from '@/components/profile/ProfileMenu';
 import { requestUnlinkFromWatch, stopWatchLink } from '@/lib/ble-manager';
 import { DeviceLink, getActiveDeviceLink, unlinkWatchDevice } from '@/lib/deviceLink';
+import { AthleticProfile, getAthleticProfile } from '@/lib/athleteProfile';
 import { getProfilePhotoUrl } from '@/lib/profilePhoto';
 import {
   SessionMetricRecord,
   fetchAthleteSessionHistory,
   getCurrentAthleteRecord,
   invalidateAthleteRecordCache,
-  athleteLabel,
+  clearIdentityCache,
 } from '@/lib/sessionService';
 import { formatDateTime, formatDuration, promptExport } from '@/lib/exportReport';
 import { signOutOnThisPhone } from '@/lib/authRole';
@@ -23,7 +27,6 @@ import {
   Alert,
   BackHandler,
   RefreshControl,
-  ScrollView,
   StyleSheet,
   View,
 } from 'react-native';
@@ -42,6 +45,7 @@ import {
   useTheme,
 } from 'react-native-paper';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { RevealScrollView } from '@/components/ui/Reveal';
 
 // ─── Helpers ─────────────────────────────────────────────────
 
@@ -53,10 +57,13 @@ function getInitials(name: string): string {
   return name.slice(0, 2).toUpperCase();
 }
 
-type ProfileSection = 'personal' | 'device' | 'account' | 'privacy';
+type ProfileSection = 'personal' | 'athletic' | 'injuries' | 'goals' | 'device' | 'account' | 'privacy';
 
 const SECTION_TITLES: Record<ProfileSection, string> = {
   personal: 'Personal information',
+  athletic: 'Athletic profile',
+  injuries: 'Injury history',
+  goals: 'Training goals',
   device: 'Assigned device',
   account: 'Settings',
   privacy: 'Privacy and data',
@@ -105,6 +112,13 @@ export default function ProfileScreen() {
     gender: '',
   });
   const [history, setHistory] = useState<SessionMetricRecord[]>([]);
+  const [athletic, setAthletic] = useState<AthleticProfile>({
+    team: null,
+    position: null,
+    heightCm: null,
+    weightKg: null,
+    injuryConsent: false,
+  });
   const [exporting, setExporting] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
   const [inlineFields, setInlineFields] = useState({
@@ -181,6 +195,9 @@ export default function ProfileScreen() {
       const athlete = await getCurrentAthleteRecord();
       setAthleteId(athlete?.id ?? null);
       setJerseyNumber(athlete?.jerseyNumber ?? null);
+      if (athlete?.id != null) {
+        getAthleticProfile(athlete.id).then(setAthletic).catch(() => undefined);
+      }
       const historyRes = await fetchAthleteSessionHistory(athlete?.id);
       setHistory(historyRes.data);
 
@@ -297,7 +314,7 @@ export default function ProfileScreen() {
     promptExport(
       {
         title: 'My training sessions',
-        fileName: 'SmartAthlete_my_sessions',
+        fileName: 'SmartLit_my_sessions',
         subtitle: [
           `${athleteName}${jerseyNumber ? ` · #${jerseyNumber}` : ''}`,
           `${first} – ${last}`,
@@ -426,7 +443,7 @@ export default function ProfileScreen() {
     <SafeAreaView
       style={[styles.safeArea, { backgroundColor: theme.colors.background }]}
     >
-      <ScrollView
+      <RevealScrollView
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
         refreshControl={
@@ -442,10 +459,10 @@ export default function ProfileScreen() {
           <>
             {/* ─── Page Title ─── */}
             <Text
-              variant="headlineLarge"
-              style={[styles.pageTitle, { color: theme.colors.onBackground }]}
+              variant="headlineMedium"
+              style={[styles.pageTitle, { color: theme.colors.onSurface }]}
             >
-              My Profile
+              Profile
             </Text>
 
             {/* ─── Profile Card ─── */}
@@ -471,14 +488,11 @@ export default function ProfileScreen() {
                   <Text variant="bodyMedium" style={{ color: theme.colors.onPrimaryContainer }}>
                     {profile.username ? `@${profile.username}` : athleteEmail}
                   </Text>
-                  {athleteId != null && (
-                    <Text
-                      variant="labelSmall"
-                      style={{ color: theme.colors.onPrimaryContainer, fontWeight: '600' }}
-                    >
-                      {athleteLabel({ id: athleteId, jerseyNumber })}
+                  {jerseyNumber ? (
+                    <Text variant="labelLarge" style={{ color: theme.colors.onPrimaryContainer }}>
+                      #{jerseyNumber}
                     </Text>
-                  )}
+                  ) : null}
                 </View>
                 <IconButton
                   icon="cog-outline"
@@ -498,12 +512,12 @@ export default function ProfileScreen() {
               ].map((stat) => (
                 <View
                   key={stat.label}
-                  style={[styles.statTile, { backgroundColor: theme.colors.surfaceVariant }]}
+                  style={[styles.statTile, { backgroundColor: theme.colors.elevation.level2 }]}
                 >
                   <Text variant="labelMedium" style={{ color: theme.colors.onSurfaceVariant }}>
                     {stat.label}
                   </Text>
-                  <Text variant="titleLarge" style={{ color: theme.colors.onSurface, fontWeight: '800' }}>
+                  <Text variant="titleLarge" style={{ color: theme.colors.onSurface, fontWeight: '700' }}>
                     {stat.value}
                     {stat.unit ? (
                       <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }}>
@@ -524,13 +538,35 @@ export default function ProfileScreen() {
                 subtitle="Name, email, birthdate and gender"
                 onPress={() => setSection('personal')}
               />
+              <MenuRow
+                icon="basketball"
+                title="Athletic profile"
+                subtitle={
+                  [athletic.team, athletic.position, athletic.heightCm ? `${athletic.heightCm} cm` : null, athletic.weightKg ? `${athletic.weightKg} kg` : null]
+                    .filter(Boolean)
+                    .join(' · ') || 'Team, position, height and weight'
+                }
+                onPress={() => setSection('athletic')}
+              />
+              <MenuRow
+                icon="bandage"
+                title="Injury history"
+                subtitle={athletic.injuryConsent ? 'Shared with your coach' : 'Private'}
+                onPress={() => setSection('injuries')}
+              />
+              <MenuRow
+                icon="flag-checkered"
+                title="Training goals"
+                subtitle="Weekly targets and progress"
+                onPress={() => setSection('goals')}
+              />
             </MenuGroup>
 
             <MenuGroup label="Device">
               <MenuRow
                 icon="watch"
-                title="Assigned device"
-                subtitle={deviceLink ? deviceLink.watch_name || 'Wear OS Device' : 'No device linked'}
+                title="Smartwatch"
+                subtitle={deviceLink ? deviceLink.watch_name || 'Wear OS watch' : 'Not paired'}
                 onPress={() => setSection('device')}
               />
             </MenuGroup>
@@ -539,7 +575,7 @@ export default function ProfileScreen() {
               <MenuRow
                 icon="shield-check-outline"
                 title="Privacy and data"
-                subtitle="How your data is used, export"
+                subtitle="How your data is used"
                 onPress={() => setSection('privacy')}
               />
             </MenuGroup>
@@ -550,7 +586,7 @@ export default function ProfileScreen() {
               variant="labelSmall"
               style={[styles.versionText, { color: theme.colors.onSurfaceVariant }]}
             >
-              SmartAthlete v{Constants.expoConfig?.version ?? '1.0.0'}
+              SmartLit v{Constants.expoConfig?.version ?? '1.0.0'}
             </Text>
           </>
         ) : (
@@ -733,6 +769,20 @@ export default function ProfileScreen() {
           />
         )}
 
+        {section === 'athletic' && (
+          <AthleticProfileCard athleteId={athleteId} profile={athletic} onChange={setAthletic} />
+        )}
+
+        {section === 'goals' && <TrainingGoalsCard history={history} />}
+
+        {section === 'injuries' && (
+          <InjuryHistoryCard
+            athleteId={athleteId}
+            consent={athletic.injuryConsent}
+            onConsentChange={(injuryConsent) => setAthletic((p) => ({ ...p, injuryConsent }))}
+          />
+        )}
+
         {/* ─── Account ─── */}
         {section === 'account' && (
           <Card
@@ -824,7 +874,7 @@ export default function ProfileScreen() {
             Withdraw participation
           </Button>
         )}
-      </ScrollView>
+      </RevealScrollView>
 
       {/* ─── Unlinking Modal Dialog ─── */}
       <Portal>
@@ -921,18 +971,18 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   scrollContent: {
-    padding: 20,
+    padding: 16,
     paddingBottom: 32,
     gap: 16,
   },
   pageTitle: {
-    fontWeight: '700',
-    marginBottom: 4,
+    fontWeight: '600',
+    marginTop: 8,
   },
 
   // Profile card
   profileCard: {
-    borderRadius: 20,
+    borderRadius: 28,
   },
   profileCardContent: {
     flexDirection: 'row',
@@ -982,7 +1032,7 @@ const styles = StyleSheet.create({
   },
   statTile: {
     flex: 1,
-    borderRadius: 18,
+    borderRadius: 16,
     padding: 14,
     gap: 2,
   },

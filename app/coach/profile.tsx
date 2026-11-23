@@ -4,7 +4,7 @@ import ProfileAvatar from '@/components/profile/ProfileAvatar';
 import { MenuGroup, MenuRow, SectionHeader } from '@/components/profile/ProfileMenu';
 import { signOutOnThisPhone } from '@/lib/authRole';
 import { clearCoachLogin } from '@/lib/coachSession';
-import { getProfilePhotoUrl } from '@/lib/profilePhoto';
+import { getCachedCoachPhotoUrl, getCoachPhotoUrl } from '@/lib/profilePhoto';
 import { getJerseyNumbersByAthlete } from '@/lib/coachService';
 import { formatDateTime, formatDuration, promptExport } from '@/lib/exportReport';
 import { getAthleteRealNames, realNameOr } from '@/lib/athleteNames';
@@ -18,7 +18,6 @@ import {
   Alert,
   BackHandler,
   RefreshControl,
-  ScrollView,
   StyleSheet,
   View,
 } from 'react-native';
@@ -35,6 +34,7 @@ import {
   useTheme,
 } from 'react-native-paper';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { RevealScrollView } from '@/components/ui/Reveal';
 
 interface CoachProfileData {
   firstName: string;
@@ -98,6 +98,8 @@ export default function CoachProfileScreen() {
   const [section, setSection] = useState<CoachSection | null>(null);
   const [userId, setUserId] = useState<string | null>(null);
   const [photoUrl, setPhotoUrl] = useState<string | null>(null);
+  // Until the first load finishes (so the "no verified login" note doesn't flash)
+  const [loadingProfile, setLoadingProfile] = useState(true);
 
   // Hardware back returns from a section page to the profile menu.
   useEffect(() => {
@@ -136,7 +138,7 @@ export default function CoachProfileScreen() {
           const meta = user.user_metadata ?? {};
           setEmail(user.email ?? '');
           setUserId(user.id);
-          getProfilePhotoUrl(user.id).then(setPhotoUrl);
+
           setProfile({
             firstName: meta.firstName ?? '',
             middleName: meta.middleName ?? '',
@@ -146,6 +148,10 @@ export default function CoachProfileScreen() {
             gender: meta.gender ?? '',
           });
         }
+
+        // Remembered photo right away, then the current one (also without an Auth login)
+        getCachedCoachPhotoUrl().then((cached) => cached && setPhotoUrl((cur) => cur ?? cached));
+        getCoachPhotoUrl().then(setPhotoUrl).catch(() => undefined);
 
         const record = await getCurrentCoachRecord();
         setCoachId(record?.id ?? null);
@@ -169,6 +175,7 @@ export default function CoachProfileScreen() {
         console.warn('Error loading coach profile:', err);
       } finally {
         if (isPullToRefresh) setRefreshing(false);
+        setLoadingProfile(false);
       }
     },
     [router]
@@ -295,7 +302,7 @@ export default function CoachProfileScreen() {
       promptExport(
         {
           title: 'Team session report',
-          fileName: 'SmartAthlete_team_report',
+          fileName: 'SmartLit_team_report',
           subtitle: [`${first} – ${last}`],
           summary: [
             { label: 'Athletes', value: String(athleteCount) },
@@ -340,7 +347,7 @@ export default function CoachProfileScreen() {
 
   return (
     <SafeAreaView style={[styles.safeArea, { backgroundColor: theme.colors.background }]}>
-      <ScrollView
+      <RevealScrollView
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
         refreshControl={
@@ -354,7 +361,7 @@ export default function CoachProfileScreen() {
       >
         {section === null ? (
           <>
-            <Text variant="headlineLarge" style={[styles.title, { color: theme.colors.onBackground }]}>
+            <Text variant="headlineMedium" style={[styles.title, { color: theme.colors.onSurface }]}>
               Profile
             </Text>
 
@@ -366,6 +373,11 @@ export default function CoachProfileScreen() {
               <Card.Content style={styles.profileCardContent}>
                 <ProfileAvatar
                   userId={userId}
+                  onNeedSignIn={async () => {
+                    await clearCoachLogin();
+                    await signOutOnThisPhone().catch(() => undefined);
+                    router.replace('/coach-sign-in' as any);
+                  }}
                   initials={initials}
                   photoUrl={photoUrl}
                   onChange={setPhotoUrl}
@@ -379,12 +391,6 @@ export default function CoachProfileScreen() {
                   </Text>
                   <Text variant="bodyMedium" style={{ color: theme.colors.onPrimaryContainer }}>
                     {profile.username ? `@${profile.username}` : email}
-                  </Text>
-                  <Text
-                    variant="labelSmall"
-                    style={{ color: theme.colors.onPrimaryContainer, fontWeight: '600' }}
-                  >
-                    Coach{coachId != null ? ` · ID #${coachId}` : ''}
                   </Text>
                 </View>
                 <IconButton
@@ -405,12 +411,12 @@ export default function CoachProfileScreen() {
               ].map((stat) => (
                 <View
                   key={stat.label}
-                  style={[styles.statTile, { backgroundColor: theme.colors.surfaceVariant }]}
+                  style={[styles.statTile, { backgroundColor: theme.colors.elevation.level2 }]}
                 >
                   <Text variant="labelMedium" style={{ color: theme.colors.onSurfaceVariant }}>
                     {stat.label}
                   </Text>
-                  <Text variant="titleLarge" style={{ color: theme.colors.onSurface, fontWeight: '800' }}>
+                  <Text variant="titleLarge" style={{ color: theme.colors.onSurface, fontWeight: '700' }}>
                     {stat.value ?? '--'}
                   </Text>
                 </View>
@@ -442,7 +448,7 @@ export default function CoachProfileScreen() {
               variant="labelSmall"
               style={[styles.versionText, { color: theme.colors.onSurfaceVariant }]}
             >
-              SmartAthlete v{Constants.expoConfig?.version ?? '1.0.0'}
+              SmartLit v{Constants.expoConfig?.version ?? '1.0.0'}
             </Text>
           </>
         ) : (
@@ -589,7 +595,7 @@ export default function CoachProfileScreen() {
             </Card.Content>
           </Card>
         )}
-      </ScrollView>
+      </RevealScrollView>
 
       <Portal>
         {/* ─── Change Password Dialog ─── */}
@@ -637,18 +643,18 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   scrollContent: {
-    padding: 20,
+    padding: 16,
     paddingBottom: 32,
     gap: 16,
   },
   title: {
-    fontWeight: '400',
+    fontWeight: '600',
     marginTop: 8,
   },
 
   // Profile card
   profileCard: {
-    borderRadius: 24,
+    borderRadius: 28,
   },
   profileCardContent: {
     flexDirection: 'row',
@@ -668,7 +674,7 @@ const styles = StyleSheet.create({
   },
   statTile: {
     flex: 1,
-    borderRadius: 18,
+    borderRadius: 16,
     padding: 14,
     gap: 2,
   },

@@ -1,7 +1,7 @@
 import { useFocusEffect } from '@react-navigation/native';
 import { useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, Pressable, RefreshControl, ScrollView, StyleSheet, View } from 'react-native';
+import { Alert, Pressable, RefreshControl, StyleSheet, View } from 'react-native';
 
 import { athletePresence, subscribeCoachLive } from '@/lib/coachLive';
 import {
@@ -12,11 +12,14 @@ import {
   FAB,
   Icon,
   IconButton,
+  SegmentedButtons,
   Surface,
   Text,
   useTheme,
 } from 'react-native-paper';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { RevealScrollView } from '@/components/ui/Reveal';
+import { Banner, EmptyState, ScreenHeader } from '@/components/ui/m3';
 import { Image } from 'expo-image';
 
 import { getJerseyNumbersByAthlete } from '@/lib/coachService';
@@ -164,10 +167,8 @@ function SessionCard({ session, onDelete, onEdit, progress, results, jerseys, ph
 
   const venueLabel =
     session.locationType === 'at_home'
-      ? '🏠 At Home'
-      : session.venueName
-      ? `📍 ${session.venueName}`
-      : '📍 Ormoc Venue';
+      ? 'At home'
+      : session.venueName || 'Venue';
 
   const attendees = session.acceptedAthletes || [];
   const progressOf = (athleteId: number) => progress.get(`${session.id}:${athleteId}`);
@@ -228,7 +229,7 @@ function SessionCard({ session, onDelete, onEdit, progress, results, jerseys, ph
     <Surface
       style={[
         styles.sessionCard,
-        { backgroundColor: theme.colors.elevation.level1, opacity: ended ? 0.65 : 1 },
+        { backgroundColor: theme.colors.elevation.level2 },
       ]}
       elevation={0}
     >
@@ -247,11 +248,6 @@ function SessionCard({ session, onDelete, onEdit, progress, results, jerseys, ph
               {badge.label}
             </Text>
           </View>
-          {ended && (
-            <View style={[styles.typeBadge, { backgroundColor: '#E2E8F0' }]}>
-              <Text style={[styles.typeBadgeText, { color: '#475569' }]}>Ended</Text>
-            </View>
-          )}
         </View>
 
         {onEdit && !ended && (
@@ -284,6 +280,11 @@ function SessionCard({ session, onDelete, onEdit, progress, results, jerseys, ph
 
       {/* Venue & Drills Summary */}
       <View style={styles.venueAndDrillsRow}>
+        <Icon
+          source={session.locationType === 'at_home' ? 'home-outline' : 'map-marker-outline'}
+          size={18}
+          color={theme.colors.onSurfaceVariant}
+        />
         <Text
           variant="bodyMedium"
           style={{ color: theme.colors.onSurfaceVariant, flex: 1 }}
@@ -312,16 +313,13 @@ function SessionCard({ session, onDelete, onEdit, progress, results, jerseys, ph
             <Icon
               source={attendees.length > 0 ? 'account-check' : 'account-clock-outline'}
               size={18}
-              color={attendees.length > 0 ? '#2E7D32' : theme.colors.onSurfaceVariant}
+              color={attendees.length > 0 ? theme.colors.primary : theme.colors.onSurfaceVariant}
             />
             <Text
-              variant="labelMedium"
-              style={{
-                color: attendees.length > 0 ? '#2E7D32' : theme.colors.onSurfaceVariant,
-                fontWeight: '700',
-              }}
+              variant="labelLarge"
+              style={{ color: attendees.length > 0 ? theme.colors.primary : theme.colors.onSurfaceVariant }}
             >
-              {attendees.length} {attendees.length === 1 ? 'Athlete' : 'Athletes'} Accepted
+              {attendees.length} accepted
             </Text>
             {liveCount > 0 && (
               <View style={[styles.syncChip, { backgroundColor: SYNC_BADGE.live.bg }]}>
@@ -378,9 +376,8 @@ function SessionCard({ session, onDelete, onEdit, progress, results, jerseys, ph
               mode="text"
               compact
               onPress={() => setShowAttendees(!showAttendees)}
-              labelStyle={{ fontSize: 12, marginHorizontal: 4 }}
             >
-              {showAttendees ? 'Hide' : 'View Roster'}
+              {showAttendees ? 'Hide' : 'Roster'}
             </Button>
           )}
         </View>
@@ -398,13 +395,13 @@ function SessionCard({ session, onDelete, onEdit, progress, results, jerseys, ph
                 onPress={() => result && toggleExpanded(att.athleteId)}
                 style={[
                   styles.attendeeCard,
-                  { backgroundColor: theme.colors.elevation.level2 },
+                  { backgroundColor: theme.colors.elevation.level4 },
                 ]}
               >
               <View style={styles.attendeePill}>
                 <AthleteAvatar name={att.athleteName} photo={att.userId ? photos.get(att.userId) : undefined} />
-                <View style={styles.athleteIdBadge}>
-                  <Text style={styles.athleteIdText}>
+                <View style={[styles.athleteIdBadge, { backgroundColor: theme.colors.secondaryContainer }]}>
+                  <Text style={[styles.athleteIdText, { color: theme.colors.onSecondaryContainer }]}>
                     {jerseys.get(Number(att.athleteId)) ? `#${jerseys.get(Number(att.athleteId))}` : `ID #${att.athleteId}`}
                   </Text>
                 </View>
@@ -457,6 +454,22 @@ function SessionCard({ session, onDelete, onEdit, progress, results, jerseys, ph
                             {p.boundaryMeters != null ? ` · ${p.boundaryMeters}m` : ''}
                           </Text>
                         </View>
+                      )}
+                      {(p.jumpsRejected ?? 0) > 0 && (
+                        <Pressable
+                          onPress={() =>
+                            Alert.alert(
+                              'Jumps not counted',
+                              `${p.jumpsRejected} jump-like movement${p.jumpsRejected === 1 ? ' was' : 's were'} not counted for ${att.athleteName}: the watch saw no real leg push / foot landing (e.g. the arm swung up and down), the heart rate didn't rise like it does when jumping, or (plyometrics) the jumps weren't an unbroken run of quick rebounds.`
+                            )
+                          }
+                          style={[styles.syncChip, { backgroundColor: '#FEF3C7' }]}
+                        >
+                          <Icon source="debug-step-over" size={12} color="#B45309" />
+                          <Text style={[styles.syncChipText, { color: '#B45309' }]}>
+                            {p.jumpsRejected} jump{p.jumpsRejected === 1 ? '' : 's'} not counted
+                          </Text>
+                        </Pressable>
                       )}
                     </View>
                   );
@@ -599,6 +612,7 @@ export default function CoachSessionsScreen() {
     // Refetch follows the ids, the 30 s tick and realtime changes
   }, [sessionIdsKey, tick, fastTick]);
 
+  const [view, setView] = useState<'upcoming' | 'ended'>('upcoming');
   const activeSessions = sessions.filter((s) => !isSessionEnded(s));
   const endedSessions = sessions.filter((s) => isSessionEnded(s));
 
@@ -628,8 +642,8 @@ export default function CoachSessionsScreen() {
 
   const handleDeleteSession = (sessionId: string | number, sessionTitle: string) => {
     Alert.alert(
-      'Delete Session',
-      `Are you sure you want to remove "${sessionTitle}"? This will cancel the session and delete all accepted athlete check-ins for it.`,
+      'Delete session?',
+      `"${sessionTitle}" and its athlete check-ins will be removed.`,
       [
         { text: 'Cancel', style: 'cancel' },
         {
@@ -652,28 +666,26 @@ export default function CoachSessionsScreen() {
     );
   };
 
-  return (
-    <SafeAreaView style={[styles.safeArea, { backgroundColor: theme.colors.background }]}>
-      <View style={styles.wrapper}>
-        {/* ─── Header ─── */}
-        <View style={styles.header}>
-          <Text
-            variant="headlineMedium"
-            style={[styles.headerTitle, { color: theme.colors.onBackground }]}
-          >
-            Sessions
-          </Text>
-          <FAB
-            icon="plus"
-            size="small"
-            style={[styles.fab, { backgroundColor: theme.colors.primary }]}
-            color={theme.colors.onPrimary}
-            onPress={() => router.push('/coach/add-session' as any)}
-          />
-        </View>
+  const shown = view === 'upcoming' ? activeSessions : endedSessions;
 
-        {/* ─── Sessions List ─── */}
-        <ScrollView
+  return (
+    <SafeAreaView edges={['top']} style={[styles.safeArea, { backgroundColor: theme.colors.background }]}>
+      <View style={styles.wrapper}>
+        <ScreenHeader title="Sessions" />
+
+        {!loading && sessions.length > 0 && (
+          <SegmentedButtons
+            value={view}
+            onValueChange={(v) => setView(v as 'upcoming' | 'ended')}
+            style={styles.segments}
+            buttons={[
+              { value: 'upcoming', label: `Upcoming (${activeSessions.length})` },
+              { value: 'ended', label: `Past (${endedSessions.length})` },
+            ]}
+          />
+        )}
+
+        <RevealScrollView
           contentContainerStyle={styles.scrollContent}
           showsVerticalScrollIndicator={false}
           refreshControl={
@@ -681,6 +693,7 @@ export default function CoachSessionsScreen() {
               refreshing={refreshing}
               onRefresh={() => loadSessions(true)}
               tintColor={theme.colors.primary}
+              colors={[theme.colors.primary]}
             />
           }
         >
@@ -689,55 +702,35 @@ export default function CoachSessionsScreen() {
               <ActivityIndicator size="large" color={theme.colors.primary} />
             </View>
           ) : sessions.length === 0 ? (
-            <View style={styles.emptyContainer}>
-              <Icon
-                source="calendar-blank-outline"
-                size={56}
-                color={theme.colors.outlineVariant}
-              />
-              <Text
-                variant="titleMedium"
-                style={[styles.emptyTitle, { color: theme.colors.onSurface }]}
-              >
-                No upcoming sessions
-              </Text>
-              <Text
-                variant="bodyMedium"
-                style={[styles.emptySubtitle, { color: theme.colors.onSurfaceVariant }]}
-              >
-                Create a session to set training regimes and track athlete attendance.
-              </Text>
-              <Button
-                mode="contained"
-                icon="plus"
-                onPress={() => router.push('/coach/add-session' as any)}
-                style={styles.emptyButton}
-              >
-                Create session
-              </Button>
-            </View>
+            <EmptyState
+              icon="calendar-blank-outline"
+              title="No sessions yet"
+              body="Create a session to plan drills and see who shows up."
+              action={{ label: 'New session', icon: 'plus', onPress: () => router.push('/coach/add-session' as any) }}
+              style={{ paddingTop: 60 }}
+            />
           ) : (
             <>
-              <Text
-                variant="labelLarge"
-                style={[styles.sectionLabel, { color: theme.colors.onSurfaceVariant }]}
-              >
-                UPCOMING SESSIONS ({activeSessions.length})
-              </Text>
               {isSessionProgressAvailable() === false && (
-                <View style={[styles.syncChip, styles.setupNotice]}>
-                  <Icon source="database-alert-outline" size={14} color="#92400E" />
-                  <Text style={[styles.syncChipText, { color: '#92400E', flexShrink: 1 }]}>
-                    Live / pending sync status needs the database update (supabase_session_progress.sql).
-                  </Text>
-                </View>
+                <Banner
+                  icon="database-alert-outline"
+                  tone="warn"
+                  text="Live status needs a database update (supabase_session_progress.sql)."
+                  style={{ marginBottom: 12 }}
+                />
               )}
-              {activeSessions.map((session) => (
+              {shown.length === 0 && (
+                <EmptyState
+                  icon={view === 'upcoming' ? 'calendar-clock' : 'calendar-check'}
+                  title={view === 'upcoming' ? 'Nothing scheduled' : 'No past sessions'}
+                />
+              )}
+              {shown.map((session) => (
                 <SessionCard
                   key={String(session.id)}
                   session={session}
                   onDelete={handleDeleteSession}
-                  onEdit={handleEditSession}
+                  onEdit={view === 'upcoming' ? handleEditSession : undefined}
                   progress={progress}
                   results={results}
                   jerseys={jerseys}
@@ -745,31 +738,17 @@ export default function CoachSessionsScreen() {
                   onReviewed={() => setTick((t) => t + 1)}
                 />
               ))}
-              {endedSessions.length > 0 && (
-                <>
-                  <Text
-                    variant="labelLarge"
-                    style={[styles.sectionLabel, { color: theme.colors.onSurfaceVariant }]}
-                  >
-                    ENDED SESSIONS ({endedSessions.length})
-                  </Text>
-                  {endedSessions.map((session) => (
-                    <SessionCard
-                      key={String(session.id)}
-                      session={session}
-                      onDelete={handleDeleteSession}
-                      progress={progress}
-                      results={results}
-                      jerseys={jerseys}
-                      photos={photos}
-                      onReviewed={() => setTick((t) => t + 1)}
-                    />
-                  ))}
-                </>
-              )}
             </>
           )}
-        </ScrollView>
+        </RevealScrollView>
+
+        <FAB
+          icon="plus"
+          label="New session"
+          style={[styles.fab, { backgroundColor: theme.colors.primaryContainer }]}
+          color={theme.colors.onPrimaryContainer}
+          onPress={() => router.push('/coach/add-session' as any)}
+        />
       </View>
     </SafeAreaView>
   );
@@ -799,12 +778,18 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   fab: {
+    position: 'absolute',
+    right: 16,
+    bottom: 16,
     borderRadius: 16,
-    elevation: 0,
+  },
+  segments: {
+    marginHorizontal: 16,
+    marginBottom: 12,
   },
   scrollContent: {
-    paddingHorizontal: 20,
-    paddingBottom: 40,
+    paddingHorizontal: 16,
+    paddingBottom: 96,
     flexGrow: 1,
   },
   loadingContainer: {
@@ -821,9 +806,9 @@ const styles = StyleSheet.create({
 
   // ─── Session Card ───
   sessionCard: {
-    borderRadius: 18,
+    borderRadius: 16,
     padding: 16,
-    marginBottom: 14,
+    marginBottom: 12,
   },
   cardTopRow: {
     flexDirection: 'row',
@@ -925,13 +910,11 @@ const styles = StyleSheet.create({
     gap: 2,
   },
   athleteIdBadge: {
-    backgroundColor: '#1E3A5F',
     paddingHorizontal: 7,
     paddingVertical: 2,
     borderRadius: 6,
   },
   athleteIdText: {
-    color: '#FFFFFF',
     fontSize: 11,
     fontWeight: '700',
   },

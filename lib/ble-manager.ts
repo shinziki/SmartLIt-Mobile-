@@ -127,7 +127,7 @@ export function scanForWearDevices(
       }
 
       if (device) {
-        const name = device.name || device.localName || 'SmartAthlete Watch';
+        const name = device.name || device.localName || 'SmartLit Watch';
         onDeviceFound({
           id: device.id,
           name,
@@ -631,7 +631,52 @@ export async function sendUnlinkRequestToWatch(
  * If that fails or if watchNodeId is a manual code (e.g. 'WATCH-849215'),
  * performs a scan for the SmartAthlete GATT service and connects.
  */
+/** A BLE address / UUID we can connect to directly (not a manual "WATCH-123456" code). */
+function isDirectWatchId(watchNodeId?: string): boolean {
+  return (
+    !!watchNodeId &&
+    !watchNodeId.startsWith('WATCH-') &&
+    (watchNodeId.includes(':') || watchNodeId.includes('-'))
+  );
+}
+
+/** Whether an open connection already exposes the watch's service (cached; no BLE traffic). */
+async function hasWatchService(device: Device): Promise<boolean> {
+  try {
+    const svcs = await device.services();
+    return svcs.some((s) => s.uuid.toLowerCase() === BLE_SERVICE_UUID.toLowerCase());
+  } catch {
+    return false; // services not discovered on this connection yet
+  }
+}
+
+// One connection attempt at a time: a ping, a session start and the telemetry
+// subscription's auto-reconnect can all ask at once, and two parallel connects to the same
+// watch cancel each other (dropping whichever link was up).
+let connectInFlight: { key: string; promise: Promise<Device> } | null = null;
+
 export async function connectToWatchForUnlink(
+  watchNodeId?: string,
+  onStatusUpdate?: (status: string) => void
+): Promise<Device> {
+  const key = watchNodeId ?? '';
+  while (connectInFlight) {
+    if (connectInFlight.key === key) return connectInFlight.promise;
+    // Another watch id is being connected: let it finish first (it may leave this
+    // watch connected, and the fast path below then returns it straight away)
+    await connectInFlight.promise.catch(() => undefined);
+  }
+  const promise = connectToWatchOnce(watchNodeId, onStatusUpdate);
+  const entry = { key, promise };
+  connectInFlight = entry;
+  try {
+    return await promise;
+  } finally {
+    if (connectInFlight === entry) connectInFlight = null;
+  }
+}
+
+async function connectToWatchOnce(
   watchNodeId?: string,
   onStatusUpdate?: (status: string) => void
 ): Promise<Device> {
@@ -647,10 +692,19 @@ export async function connectToWatchForUnlink(
     throw new Error('Bluetooth is turned off. Please turn on Bluetooth.');
   }
 
-  const isDirectId =
-    watchNodeId &&
-    !watchNodeId.startsWith('WATCH-') &&
-    (watchNodeId.includes(':') || watchNodeId.includes('-'));
+  const isDirectId = isDirectWatchId(watchNodeId);
+
+  // Already connected to this watch with its service discovered: use the link as it is.
+  // Re-discovering or renegotiating the MTU on a link that is streaming can drop it.
+  const current = activeTelemetryDevice;
+  if (
+    current &&
+    (!isDirectId || current.id.toLowerCase() === watchNodeId!.toLowerCase()) &&
+    (await manager.isDeviceConnected(current.id).catch(() => false)) &&
+    (await hasWatchService(current))
+  ) {
+    return current;
+  }
 
   if (isDirectId) {
     onStatusUpdate?.('Connecting to your watch directly…');
@@ -659,7 +713,12 @@ export async function connectToWatchForUnlink(
       let device: Device;
       if (alreadyConnected) {
         const knownDevices = await manager.devices([watchNodeId!]).catch(() => []);
-        device = knownDevices[0] || (await manager.connectToDevice(watchNodeId!));
+        const known = knownDevices[0];
+        if (known && (await hasWatchService(known))) {
+          activeTelemetryDevice = known;
+          return known;
+        }
+        device = known || (await manager.connectToDevice(watchNodeId!));
       } else {
         device = await Promise.race([
           manager.connectToDevice(watchNodeId!),
@@ -738,7 +797,7 @@ export async function connectToWatchForUnlink(
         cleanup();
         reject(
           new Error(
-            'Could not find your SmartAthlete watch nearby. Please ensure the watch screen is active and Bluetooth is enabled.'
+            'Could not find your SmartLit watch nearby. Please ensure the watch screen is active and Bluetooth is enabled.'
           )
         );
       }
@@ -774,7 +833,7 @@ export async function connectToWatchForUnlink(
 
           resolved = true;
           cleanup();
-          onStatusUpdate?.(`Found ${devName || 'SmartAthlete watch'}! Connecting…`);
+          onStatusUpdate?.(`Found ${devName || 'SmartLit watch'}! Connecting…`);
 
           try {
             const connectedDevice = await Promise.race([
@@ -961,6 +1020,59 @@ export async function sendStartSessionToWatch(
   }
 }
 
+/** Where the phone's running session is, for a watch rejoining it. */
+export interface SessionRejoinPoint {
+  secs: number;
+  drill: number;
+  drillSecs: number;
+  paused: boolean;
+  steps: number;
+  meters: number;
+  jumps: number;
+  reps: number;
+  load: number;
+  accelerations: number;
+}
+
+/**
+ * Puts a watch that fell out of the session (back on its ready screen while this phone
+ * kept the session running) back into it. Same START_SESSION command as a normal start,
+ * plus a "rejoin" block: the watch skips its countdown and carries on from the phone's
+ * time, drill and totals instead of starting over. Goes through the command queue, so it
+ * reaches the watch after anything already sent.
+ */
+export function sendRejoinSessionToWatch(
+  watchNodeId: string | undefined,
+  data: SessionStartData,
+  at: SessionRejoinPoint
+): Promise<void> {
+  const payload = `START_SESSION:${JSON.stringify({
+    sid: data.sid,
+    title: data.title,
+    drillCount: data.drillCount,
+    totalDurationMinutes: data.totalDurationMinutes,
+    drills: (data.drills || []).map((d) => ({
+      name: d.name,
+      durationMinutes: d.durationMinutes,
+      category: d.category,
+      profile: resolveSensorProfile(d),
+    })),
+    rejoin: {
+      secs: Math.max(0, Math.round(at.secs)),
+      drill: Math.max(0, at.drill),
+      drillSecs: Math.max(0, Math.round(at.drillSecs)),
+      paused: at.paused,
+      steps: Math.max(0, Math.round(at.steps)),
+      meters: Math.max(0, Math.round(at.meters * 10) / 10),
+      jumps: Math.max(0, Math.round(at.jumps)),
+      reps: Math.max(0, Math.round(at.reps)),
+      load: Math.max(0, Math.round(at.load * 10) / 10),
+      acc: Math.max(0, Math.round(at.accelerations)),
+    },
+  })}`;
+  return sendSessionControlCommand(payload, watchNodeId);
+}
+
 export interface WatchLiveTelemetry {
   secs: number;
   steps: number;
@@ -985,6 +1097,15 @@ export interface WatchLiveTelemetry {
   speed?: number;
   /** Current cadence (steps/min) */
   cadence?: number;
+  /** Explosive starts the watch detected from its accelerometer this session */
+  accBursts?: number;
+  /** Speed over the last ~3 s (km/h): shows sprints quickly */
+  burstSpeed?: number;
+  /** Live wrist tilt (degrees): pitch = forearm up/down, roll = turn around the forearm */
+  pitch?: number;
+  roll?: number;
+  /** Seconds in each wrist orientation this session: vertical, face up, face down, side */
+  orientationSecs?: [number, number, number, number];
   /** Sensor profile the watch is currently running */
   profile?: SensorProfile;
   /** Session id echoed from START_SESSION (absent on older watch builds) */
@@ -1018,6 +1139,8 @@ export interface WatchDrillRecord {
   jumps: number;
   reps: number;
   load: number;
+  /** Explosive starts in this drill (absent on older watch builds) */
+  accelerations?: number;
   avgHeartRate: number;
   maxHeartRate: number;
   /** The session ended (on the watch) with this drill */
@@ -1040,6 +1163,7 @@ function parseDrillRecord(p: any): WatchDrillRecord | null {
     jumps: n(p.j),
     reps: n(p.r),
     load: n(p.l),
+    accelerations: typeof p.ac === 'number' ? p.ac : undefined,
     avgHeartRate: n(p.ha),
     maxHeartRate: n(p.hm),
     done: p.done === true,
@@ -1134,6 +1258,14 @@ export function startLiveTelemetrySubscription(
         load: optionalNumber(parsed.load),
         speed: optionalNumber(parsed.spd),
         cadence: optionalNumber(parsed.cad),
+        accBursts: optionalNumber(parsed.acc),
+        burstSpeed: optionalNumber(parsed.bspd),
+        pitch: optionalNumber(parsed.pit),
+        roll: optionalNumber(parsed.rol),
+        orientationSecs:
+          Array.isArray(parsed.ori) && parsed.ori.length === 4
+            ? (parsed.ori.map((v: unknown) => Number(v) || 0) as [number, number, number, number])
+            : undefined,
         profile: typeof parsed.prof === 'string' ? (parsed.prof as SensorProfile) : undefined,
         sid: typeof parsed.sid === 'string' && parsed.sid ? parsed.sid : undefined,
         locked: parsed.lock === true,
@@ -1443,40 +1575,52 @@ export async function pingWatch(
   watchNodeId?: string,
   onStatusUpdate?: (status: string) => void
 ): Promise<PingWatchResult> {
-  onStatusUpdate?.('Connecting to watch for ping test…');
-
-  let device = activeTelemetryDevice;
-  const isConnected = device
-    ? await getBleManager().isDeviceConnected(device.id).catch(() => false)
-    : false;
-
-  if (!isConnected || !device) {
-    device = await connectToWatchForUnlink(watchNodeId, onStatusUpdate);
-    activeTelemetryDevice = device;
-  } else {
-    // If device was already connected, verify SmartAthlete service is present
-    try {
-      await device.discoverAllServicesAndCharacteristics();
-      const svcs = await device.services().catch(() => []);
-      const hasSmartAthlete = svcs.some(
-        (s) => s.uuid.toLowerCase() === BLE_SERVICE_UUID.toLowerCase()
-      );
-      if (!hasSmartAthlete) {
-        console.log(`Active device ${device.id} missing SmartAthlete service. Reconnecting…`);
-        device = await connectToWatchForUnlink(watchNodeId, onStatusUpdate);
-        activeTelemetryDevice = device;
-      }
-    } catch (discErr) {
-      console.warn('Re-discovery failed on cached device, reconnecting:', discErr);
-      device = await connectToWatchForUnlink(watchNodeId, onStatusUpdate);
+  let device = await getPingDevice(watchNodeId, onStatusUpdate);
+  try {
+    return await pingOnce(device, onStatusUpdate);
+  } catch (firstErr: any) {
+    console.warn('Ping attempt failed, trying once more:', firstErr?.message);
+    // A busy watch can miss one ping: try again on the same link while it is up, and
+    // reconnect only if the link itself is gone
+    const stillConnected = await getBleManager().isDeviceConnected(device.id).catch(() => false);
+    if (stillConnected) {
+      onStatusUpdate?.('No answer yet, pinging again…');
+    } else {
+      onStatusUpdate?.('Reconnecting to watch…');
+      device = await connectToWatchForUnlink(watchNodeId || device.id, onStatusUpdate);
       activeTelemetryDevice = device;
     }
+    return await pingOnce(device, onStatusUpdate);
   }
+}
 
-  if (!device) {
-    throw new Error('Unable to establish BLE connection with SmartAthlete watch.');
+/**
+ * The connection to ping over. A live link (session telemetry or the persistent watch link)
+ * is used exactly as it is: re-discovering services or renegotiating the MTU on a link
+ * that is streaming could drop it, which is what used to disconnect the watch on a ping.
+ */
+async function getPingDevice(
+  watchNodeId: string | undefined,
+  onStatusUpdate?: (status: string) => void
+): Promise<Device> {
+  const current = activeTelemetryDevice;
+  // Asked for a specific watch (e.g. one just found by a scan) that isn't the linked one
+  const wantsOther =
+    !!current && isDirectWatchId(watchNodeId) && current.id.toLowerCase() !== watchNodeId!.toLowerCase();
+  if (current && !wantsOther && (await getBleManager().isDeviceConnected(current.id).catch(() => false))) {
+    return current;
   }
+  onStatusUpdate?.('Connecting to watch for ping test…');
+  const device = await connectToWatchForUnlink(watchNodeId, onStatusUpdate);
+  activeTelemetryDevice = device;
+  return device;
+}
 
+/** One PING → PONG exchange on an open connection. */
+function pingOnce(
+  device: Device,
+  onStatusUpdate?: (status: string) => void
+): Promise<PingWatchResult> {
   onStatusUpdate?.('Sending ping signal to watch…');
 
   const sUuid = BLE_SERVICE_UUID.toLowerCase();
@@ -1502,14 +1646,17 @@ export async function pingWatch(
       }
     };
 
-    const handlePong = async (valBase64: string) => {
+    // The watch echoes the token ("PONG:<sendTime>"), which proves this ping got through.
+    // A value read by polling may be left over from an earlier exchange, so a bare answer
+    // (older watch builds) only counts when it arrives as a fresh notification.
+    const expectedPong = `${PONG_RESP}:${sendTime}`;
+    const handlePong = async (valBase64: string, fresh: boolean) => {
       if (resolved) return;
       const raw = base64ToUtf8(valBase64).trim().toUpperCase();
-      if (
-        raw.startsWith('PONG') ||
-        raw.startsWith('ACCEPTED') ||
-        raw.startsWith('CONFIRM')
-      ) {
+      const answered =
+        raw === expectedPong ||
+        (fresh && (raw === PONG_RESP || raw.startsWith('ACCEPTED') || raw.startsWith('CONFIRM')));
+      if (answered) {
         resolved = true;
         clearTimeout(timeoutId);
         cleanup();
@@ -1517,7 +1664,7 @@ export async function pingWatch(
         const rttMs = Date.now() - sendTime;
         let rssi: number | undefined = undefined;
         try {
-          const refreshed = await device!.readRSSI();
+          const refreshed = await device.readRSSI();
           rssi = refreshed.rssi ?? undefined;
         } catch {}
 
@@ -1526,8 +1673,8 @@ export async function pingWatch(
           success: true,
           rttMs,
           rssi,
-          watchId: device!.id,
-          watchName: device!.name || 'SmartAthlete Watch',
+          watchId: device.id,
+          watchName: device.name || 'SmartLit Watch',
         });
       }
     };
@@ -1555,7 +1702,7 @@ export async function pingWatch(
           }
 
           if (char?.value) {
-            handlePong(char.value);
+            handlePong(char.value, true);
           }
         }
       );
@@ -1563,40 +1710,44 @@ export async function pingWatch(
       console.warn('Could not monitor watch responses, relying on active polling:', subErr?.message);
     }
 
-    // 2. Active GATT polling fallback (every 300ms)
+    // 2. Polling fallback, in case the watch's notification gets dropped (its GATT server
+    // sends one notification at a time, and telemetry goes out every second). One read at
+    // a time, so reads don't pile up in the BLE queue ahead of the session's traffic.
+    let reading = false;
     pollInterval = setInterval(async () => {
-      if (resolved || !device) return;
+      if (resolved || reading) return;
+      reading = true;
       try {
         const char = await device.readCharacteristicForService(sUuid, respUuid);
         if (char?.value) {
-          handlePong(char.value);
+          handlePong(char.value, false);
         }
-      } catch {}
-    }, 300);
+      } catch {
+      } finally {
+        reading = false;
+      }
+    }, 600);
 
     // 3. Write PING to PAIRING_CONFIRM_CHAR_UUID
     const pingPayload = `${PING_CMD}:${sendTime}`;
     const base64Payload = utf8ToBase64(pingPayload);
 
+    const failNow = (err: any) => {
+      if (resolved) return;
+      resolved = true;
+      clearTimeout(timeoutId);
+      cleanup();
+      reject(new Error(`Could not send the ping to the watch: ${err?.message || 'write failed'}`));
+    };
+
     device
-      .writeCharacteristicWithResponseForService(
-        sUuid,
-        confirmUuid,
-        base64Payload
-      )
-      .catch((writeErr) => {
-        if (!resolved) {
-          // Fallback to writeWithoutResponse
-          device
-            .writeCharacteristicWithoutResponseForService(
-              sUuid,
-              confirmUuid,
-              base64Payload
-            )
-            .catch((err2) => {
-              console.warn('Ping write fallback error:', err2?.message);
-            });
-        }
+      .writeCharacteristicWithResponseForService(sUuid, confirmUuid, base64Payload)
+      .catch(() => {
+        if (resolved) return;
+        // Fallback to writeWithoutResponse; if that fails too the ping never left the phone
+        device
+          .writeCharacteristicWithoutResponseForService(sUuid, confirmUuid, base64Payload)
+          .catch(failNow);
       });
   });
 }
@@ -1616,7 +1767,7 @@ export async function findNearbyWatch(
     throw new Error('Bluetooth is off. Please turn on Bluetooth.');
   }
 
-  onStatusUpdate?.('Scanning for nearby SmartAthlete watch…');
+  onStatusUpdate?.('Scanning for nearby SmartLit watch…');
   const manager = getBleManager();
 
   return new Promise<DiscoveredWearDevice | null>((resolve) => {
@@ -1652,7 +1803,7 @@ export async function findNearbyWatch(
         } catch {}
         resolve({
           id: device.id,
-          name: devName || 'SmartAthlete Watch',
+          name: devName || 'SmartLit Watch',
           rssi: device.rssi,
           rawDevice: device,
         });

@@ -96,7 +96,7 @@ function buildHtml<Row>(report: ExportReport<Row>): string {
   .foot { margin-top: 12px; font-size: 9px; color: #94a3b8; }
 </style></head>
 <body>
-  <div class="brand">SmartAthlete</div>
+  <div class="brand">SmartLit</div>
   <h1>${htmlEscape(report.title)}</h1>
   ${(report.subtitle ?? []).map((l) => `<div class="sub">${htmlEscape(l)}</div>`).join('')}
   ${summary ? `<div class="stats">${summary}</div>` : ''}

@@ -1,11 +1,24 @@
 import React from 'react';
 import { StyleSheet, View } from 'react-native';
-import { Text } from 'react-native-paper';
+import { Icon, Text } from 'react-native-paper';
 
 import { Readiness } from '@/lib/coachService';
-import { Icon } from 'react-native-paper';
 import { athletePresence } from '@/lib/coachLive';
 import { SessionProgress } from '@/lib/sessionService';
+import { FatigueResult } from '@/lib/fatigue';
+import { StatusChip, Tone } from '@/components/ui/m3';
+
+/** Fatigue estimate pill: "Fatigue 24 · Low", or "Fatigue: no data". */
+export function FatiguePill({ fatigue }: { fatigue: FatigueResult }) {
+  return (
+    <View style={[styles.pill, styles.livePill, { backgroundColor: fatigue.color + '26' }]}>
+      <Icon source="battery-heart-variant" size={11} color={fatigue.color} />
+      <Text style={[styles.pillText, { color: fatigue.color }]}>
+        {fatigue.score != null ? `Fatigue ${fatigue.score} · ${fatigue.label}` : 'Fatigue: no data'}
+      </Text>
+    </View>
+  );
+}
 
 /** Athlete's status in a running session (same as the coach's Home live monitor). */
 export function LiveStatusPill({ progress }: { progress: SessionProgress }) {
@@ -18,20 +31,26 @@ export function LiveStatusPill({ progress }: { progress: SessionProgress }) {
   );
 }
 
+/** Mid-tone colors readable on both light and dark surfaces (bars, dots, values). */
 export const READINESS_COLORS: Record<Readiness, { fg: string; bg: string; label: string }> = {
-  ready: { fg: '#34D399', bg: 'rgba(52, 211, 153, 0.15)', label: 'Ready' },
-  moderate: { fg: '#FBBF24', bg: 'rgba(251, 191, 36, 0.15)', label: 'Moderate' },
-  watch: { fg: '#F87171', bg: 'rgba(248, 113, 113, 0.15)', label: 'Watch' },
-  nodata: { fg: '#9CA3AF', bg: 'rgba(156, 163, 175, 0.15)', label: 'No data' },
+  ready: { fg: '#1E9E5A', bg: 'rgba(30, 158, 90, 0.16)', label: 'Ready' },
+  moderate: { fg: '#D08700', bg: 'rgba(208, 135, 0, 0.16)', label: 'Moderate' },
+  watch: { fg: '#D93B3B', bg: 'rgba(217, 59, 59, 0.16)', label: 'Watch' },
+  baseline: { fg: '#0E8C82', bg: 'rgba(14, 140, 130, 0.16)', label: 'New' },
+  nodata: { fg: '#7A817A', bg: 'rgba(122, 129, 122, 0.16)', label: 'No data' },
 };
 
+export const READINESS_TONE: Record<Readiness, Tone> = {
+  ready: 'good',
+  moderate: 'warn',
+  watch: 'bad',
+  baseline: 'info',
+  nodata: 'neutral',
+};
+
+/** M3 status chip for an athlete's readiness. */
 export function ReadinessPill({ status }: { status: Readiness }) {
-  const c = READINESS_COLORS[status];
-  return (
-    <View style={[styles.pill, { backgroundColor: c.bg }]}>
-      <Text style={[styles.pillText, { color: c.fg }]}>{c.label}</Text>
-    </View>
-  );
+  return <StatusChip label={READINESS_COLORS[status].label} tone={READINESS_TONE[status]} />;
 }
 
 export function InitialsAvatar({

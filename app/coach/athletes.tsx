@@ -1,15 +1,21 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { FlatList, RefreshControl, StyleSheet, View } from 'react-native';
-import { ActivityIndicator, Icon, Surface, Text, TextInput, TouchableRipple, useTheme } from 'react-native-paper';
+import { RefreshControl, StyleSheet, View } from 'react-native';
+import Animated, { useAnimatedRef, useScrollOffset } from 'react-native-reanimated';
+import { ActivityIndicator, Searchbar, useTheme } from 'react-native-paper';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useFocusEffect, useIsFocused } from '@react-navigation/native';
 import { useRouter } from 'expo-router';
 
 import PhotoRequestsCard from '@/components/coach/PhotoRequestsCard';
-import { InitialsAvatar, JerseyBadge, LiveStatusPill, ReadinessPill } from '@/components/coach/readiness';
+import { LiveStatusPill, ReadinessPill } from '@/components/coach/readiness';
+import { Banner, EmptyState, FilterChip, Initials, ListGroup, ListRow, ScreenHeader } from '@/components/ui/m3';
+import { Reveal, RevealScope } from '@/components/ui/Reveal';
+import { signOutOnThisPhone } from '@/lib/authRole';
+import { clearCoachLogin } from '@/lib/coachSession';
 import { subscribeCoachLive } from '@/lib/coachLive';
 import { getLiveProgressByAthlete, SessionProgress } from '@/lib/sessionService';
 import { AthleteSummary, getTeamOverview } from '@/lib/coachService';
+import { getRealNameProblem, isMaskedName, REAL_NAME_PROBLEM_TEXT, RealNameProblem } from '@/lib/athleteNames';
 
 /**
  * Coach Athletes — searchable roster with live load (AU) and readiness
@@ -20,12 +26,16 @@ export default function CoachAthletesScreen() {
   const router = useRouter();
   const [athletes, setAthletes] = useState<AthleteSummary[]>([]);
   const [query, setQuery] = useState('');
+  const [filter, setFilter] = useState<'all' | 'attention' | 'live'>('all');
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // Athletes training right now (sessions still running)
   const [live, setLive] = useState<Map<number, SessionProgress>>(new Map());
   const isFocused = useIsFocused();
+  // Rows slide in when the tab opens and scale in as they scroll into view
+  const listRef = useAnimatedRef<Animated.FlatList<AthleteSummary>>();
+  const scrollY = useScrollOffset(listRef);
 
   useEffect(() => {
     if (!isFocused) return;
@@ -48,11 +58,15 @@ export default function CoachAthletesScreen() {
   // Reloads the profile picture requests along with the list
   const [photoRefresh, setPhotoRefresh] = useState(0);
 
+  // Full names couldn't be loaded (shown above the list with how to fix it)
+  const [nameProblem, setNameProblem] = useState<RealNameProblem | null>(null);
+
   const load = useCallback(async () => {
     setPhotoRefresh((n) => n + 1);
     try {
       const overview = await getTeamOverview();
       setAthletes(overview.athletes);
+      setNameProblem(overview.athletes.some((a) => isMaskedName(a.fullName)) ? getRealNameProblem() : null);
       setError(null);
     } catch (err: any) {
       console.warn('Error loading athletes:', err);
@@ -69,104 +83,130 @@ export default function CoachAthletesScreen() {
     }, [load])
   );
 
+  // The saved login has no Supabase session: sign in once more to get one
+  const signInAgain = async () => {
+    await clearCoachLogin();
+    await signOutOnThisPhone().catch(() => undefined);
+    router.replace('/coach-sign-in' as any);
+  };
+
+  const needsAttention = (a: AthleteSummary) => a.readiness === 'watch' || a.fatigue.level === 'high';
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return athletes;
+    const base =
+      filter === 'attention'
+        ? athletes.filter(needsAttention)
+        : filter === 'live'
+          ? athletes.filter((a) => live.has(a.id))
+          : athletes;
+    if (!q) return base;
     // "23" or "#23" finds the athlete wearing that number
     const num = q.replace(/^#/, '');
-    return athletes.filter(
+    return base.filter(
       (a) =>
         a.fullName.toLowerCase().includes(q) ||
         a.username.toLowerCase().includes(q) ||
         a.jerseyNumber === num
     );
-  }, [athletes, query]);
+  }, [athletes, query, filter, live]);
+  const attentionCount = athletes.filter(needsAttention).length;
 
-  const renderItem = ({ item }: { item: AthleteSummary }) => (
-    <Surface
-      style={[
-        styles.row,
-        { backgroundColor: theme.colors.elevation.level1, borderColor: theme.colors.outlineVariant },
-      ]}
-      elevation={0}
-    >
-      <TouchableRipple
-        style={styles.rowTouch}
-        borderless
-        onPress={() =>
-          router.push({
-            pathname: '/coach/athlete-detail',
-            params: { id: String(item.id), name: item.fullName, jersey: item.jerseyNumber ?? '' },
-          } as any)
-        }
-      >
-        <View style={styles.rowInner}>
-      <InitialsAvatar initials={item.initials} color={theme.colors.primaryContainer} />
-      <View style={styles.rowInfo}>
-        <View style={styles.nameRow}>
-          <JerseyBadge number={item.jerseyNumber} color={theme.colors.primary} />
-          <Text
-            variant="titleMedium"
-            style={{ fontWeight: '700', color: theme.colors.onSurface, flexShrink: 1 }}
-            numberOfLines={1}
-          >
-            {item.fullName}
-          </Text>
-        </View>
-        <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }} numberOfLines={1}>
-          {[item.username ? `@${item.username}` : null, item.gender || null].filter(Boolean).join(' · ')}
-        </Text>
-      </View>
-      <View style={styles.rowRight}>
-        <Text variant="titleSmall" style={{ fontWeight: '700', color: theme.colors.onSurface }}>
-          {item.lastLoadAu !== null ? `${item.lastLoadAu} AU` : '— AU'}
-        </Text>
-        <ReadinessPill status={item.readiness} />
-        {live.get(item.id) && <LiveStatusPill progress={live.get(item.id)!} />}
-      </View>
-      <Icon source="chevron-right" size={22} color={theme.colors.onSurfaceVariant} />
-        </View>
-      </TouchableRipple>
-    </Surface>
-  );
+  const renderItem = ({ item, index }: { item: AthleteSummary; index: number }) => {
+    const progress = live.get(item.id);
+    const details = [
+      item.position || item.team || (item.username ? `@${item.username}` : null),
+      item.lastLoadAu !== null ? `${item.lastLoadAu} AU last` : 'No sessions yet',
+      item.fatigue.score != null ? `Fatigue ${item.fatigue.score}` : null,
+    ].filter(Boolean);
+    return (
+      <Reveal index={index}>
+      <ListGroup style={styles.rowCard}>
+        <ListRow
+          title={`${item.jerseyNumber ? `#${item.jerseyNumber}  ` : ''}${item.fullName}`}
+          subtitle={details.join(' · ')}
+          left={<Initials name={item.fullName} tone={item.readiness === 'watch' ? 'bad' : 'primary'} />}
+          right={
+            <View style={{ alignItems: 'flex-end', gap: 4 }}>
+              <ReadinessPill status={item.readiness} />
+              {progress && <LiveStatusPill progress={progress} />}
+            </View>
+          }
+          onPress={() =>
+            router.push({
+              pathname: '/coach/athlete-detail',
+              params: { id: String(item.id), name: item.fullName, jersey: item.jerseyNumber ?? '' },
+            } as any)
+          }
+          chevron={false}
+        />
+      </ListGroup>
+      </Reveal>
+    );
+  };
 
   return (
-    <SafeAreaView style={[styles.safeArea, { backgroundColor: theme.colors.background }]}>
+    <SafeAreaView edges={['top']} style={[styles.safeArea, { backgroundColor: theme.colors.background }]}>
       <View style={styles.container}>
-        <View style={styles.header}>
-          <Text variant="headlineLarge" style={[styles.title, { color: theme.colors.onBackground }]}>
-            Athletes
-          </Text>
-          <View style={[styles.countBadge, { backgroundColor: theme.colors.primaryContainer }]}>
-            <Text style={{ color: theme.colors.primary, fontWeight: '700', fontSize: 12 }}>
-              {athletes.length}
-            </Text>
-          </View>
-        </View>
+        <ScreenHeader title="Athletes" subtitle={loading ? undefined : `${athletes.length} on your team`} style={{ paddingHorizontal: 0 }} />
 
-        <TextInput
-          mode="outlined"
-          placeholder="Search name, username or #number..."
+        <Searchbar
+          placeholder="Search name or #number"
           value={query}
           onChangeText={setQuery}
-          left={<TextInput.Icon icon="magnify" />}
-          style={styles.search}
-          outlineStyle={{ borderRadius: 16, borderColor: theme.colors.outlineVariant }}
-          dense
+          style={[styles.search, { backgroundColor: theme.colors.elevation.level3 }]}
+          inputStyle={{ minHeight: 0 }}
         />
+
+        <View style={styles.filters}>
+          {(
+            [
+              { key: 'all', label: 'All' },
+              { key: 'attention', label: `Needs attention${attentionCount ? ` (${attentionCount})` : ''}` },
+              { key: 'live', label: `Training now${live.size ? ` (${live.size})` : ''}` },
+            ] as const
+          ).map((f) => (
+            <FilterChip key={f.key} label={f.label} selected={filter === f.key} onPress={() => setFilter(f.key)} />
+          ))}
+        </View>
 
         {loading ? (
           <View style={styles.center}>
             <ActivityIndicator />
           </View>
         ) : (
-          <FlatList
+          <RevealScope scrollY={scrollY}>
+          <Animated.FlatList
+            ref={listRef}
             data={filtered}
             keyExtractor={(a) => String(a.id)}
             renderItem={renderItem}
+            // Full width, padding inside: rows sliding in aren't cut off at the edge
+            style={styles.listView}
             contentContainerStyle={styles.list}
+            keyboardShouldPersistTaps="handled"
             showsVerticalScrollIndicator={false}
-            ListHeaderComponent={<PhotoRequestsCard refreshKey={photoRefresh} />}
+            ListHeaderComponent={
+              <>
+                {nameProblem && (
+                  <Banner
+                    icon="account-alert-outline"
+                    tone={nameProblem === 'not_signed_in' ? 'info' : 'warn'}
+                    text={
+                      nameProblem === 'not_signed_in'
+                        ? 'Sign in again to see athletes’ full names.'
+                        : REAL_NAME_PROBLEM_TEXT[nameProblem]
+                    }
+                    action={
+                      nameProblem === 'not_signed_in'
+                        ? { label: 'Sign in', onPress: signInAgain }
+                        : undefined
+                    }
+                    style={{ marginBottom: 12 }}
+                  />
+                )}
+                <PhotoRequestsCard refreshKey={photoRefresh} />
+              </>
+            }
             refreshControl={
               <RefreshControl
                 refreshing={refreshing}
@@ -174,17 +214,28 @@ export default function CoachAthletesScreen() {
                   setRefreshing(true);
                   load();
                 }}
+                colors={[theme.colors.primary]}
               />
             }
             ListEmptyComponent={
-              <View style={styles.center}>
-                <Icon source="account-group-outline" size={56} color={theme.colors.outlineVariant} />
-                <Text style={{ color: theme.colors.onSurfaceVariant, marginTop: 12 }}>
-                  {error ?? (query ? 'No athletes match your search' : 'No athletes registered yet')}
-                </Text>
-              </View>
+              <EmptyState
+                icon={error ? 'cloud-alert-outline' : filter === 'live' ? 'run' : 'account-group-outline'}
+                title={
+                  error
+                    ? 'Couldn’t load athletes'
+                    : query
+                      ? 'No matches'
+                      : filter === 'attention'
+                        ? 'No one needs attention'
+                        : filter === 'live'
+                          ? 'No one is training right now'
+                          : 'No athletes yet'
+                }
+                body={error ?? (filter === 'all' && !query ? 'Athletes appear here once they register in the app.' : undefined)}
+              />
             }
           />
+          </RevealScope>
         )}
       </View>
     </SafeAreaView>
@@ -193,29 +244,11 @@ export default function CoachAthletesScreen() {
 
 const styles = StyleSheet.create({
   safeArea: { flex: 1 },
-  container: { flex: 1, paddingHorizontal: 20, paddingTop: 16 },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: 16,
-  },
-  title: { fontWeight: '800' },
-  countBadge: {
-    minWidth: 28,
-    height: 28,
-    borderRadius: 14,
-    paddingHorizontal: 8,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  search: { marginBottom: 14, backgroundColor: 'transparent' },
-  list: { gap: 10, paddingBottom: 24, flexGrow: 1 },
-  row: { borderRadius: 18, borderWidth: 1, overflow: 'hidden' },
-  rowTouch: { borderRadius: 18 },
-  rowInner: { flexDirection: 'row', alignItems: 'center', gap: 12, padding: 14 },
-  rowInfo: { flex: 1, gap: 2 },
-  nameRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  rowRight: { alignItems: 'flex-end', gap: 4 },
+  container: { flex: 1, paddingHorizontal: 16 },
+  search: { marginBottom: 12, borderRadius: 28, elevation: 0 },
+  filters: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 12 },
+  listView: { marginHorizontal: -16 },
+  list: { gap: 8, paddingBottom: 24, paddingHorizontal: 16, flexGrow: 1 },
+  rowCard: {},
   center: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingTop: 60 },
 });

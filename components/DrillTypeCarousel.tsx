@@ -31,6 +31,7 @@ const CYCLE_MS: Record<string, number> = {
     Running: 650,
     Strength: 1100,
     Jumping: 380, // one half of a bounce (down or up)
+    Plyometrics: 190, // quick, low rebounds: barely touching the ground
     Agility: 1000,
     'Cool-down': 2600,
 };
@@ -38,19 +39,19 @@ const CYCLE_MS: Record<string, number> = {
 // ─── Animation loop builder ───────────────────────────────────
 
 function buildLoop(category: string, t: Animated.Value) {
-    // Jumping: a real bounce. Fall with ease-in, rise with ease-out.
-    if (category === 'Jumping') {
+    // Jumping / Plyometrics: a real bounce. Fall with ease-in, rise with ease-out.
+    if (category === 'Jumping' || category === 'Plyometrics') {
         return Animated.loop(
             Animated.sequence([
                 Animated.timing(t, {
                     toValue: 1,
-                    duration: CYCLE_MS.Jumping,
+                    duration: CYCLE_MS[category],
                     easing: Easing.in(Easing.quad),
                     useNativeDriver: true,
                 }),
                 Animated.timing(t, {
                     toValue: 0,
-                    duration: CYCLE_MS.Jumping,
+                    duration: CYCLE_MS[category],
                     easing: Easing.out(Easing.quad),
                     useNativeDriver: true,
                 }),
@@ -213,6 +214,35 @@ function DrillMotion({
                 >
                     {glyph}
                 </Animated.View>
+            </View>
+        );
+    }
+
+    // Plyometrics: fast, low rebounds; the squash is short and sharp (stiff, quick contacts)
+    if (category === 'Plyometrics') {
+        return (
+            <View style={styles.stage}>
+                <Animated.View
+                    style={{
+                        transform: [
+                            { translateY: map([0, 1], [-4, 6]) },
+                            { scaleY: map([0, 0.85, 1], [1.05, 1, 0.85]) },
+                            { scaleX: map([0, 0.85, 1], [0.97, 1, 1.1]) },
+                        ],
+                    }}
+                >
+                    {glyph}
+                </Animated.View>
+                <Animated.View
+                    style={[
+                        styles.shadow,
+                        {
+                            backgroundColor: color,
+                            opacity: map([0, 1], [0.15, 0.4]),
+                            transform: [{ scaleX: map([0, 1], [0.65, 1]) }],
+                        },
+                    ]}
+                />
             </View>
         );
     }

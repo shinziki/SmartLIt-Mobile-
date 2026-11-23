@@ -1,4 +1,5 @@
 import * as Location from 'expo-location';
+import { ORIENTATION_INFO, liveOrientation } from '@/lib/orientation';
 import * as Speech from 'expo-speech';
 import { useIsFocused } from '@react-navigation/native';
 import { useRouter } from 'expo-router';
@@ -47,11 +48,12 @@ import {
   sendSessionControlCommand,
   sendSessionEndToWatch,
   sendSessionPauseToWatch,
+  sendRejoinSessionToWatch,
   sendSessionResumeToWatch,
   startLiveTelemetrySubscription,
 } from '@/lib/ble-manager';
 import { getActiveDeviceLink } from '@/lib/deviceLink';
-import { notifySessionEnded, prepareSessionNotifications } from '@/lib/sessionNotifications';
+import { notifySessionEnded, notifySessionEvent, prepareSessionNotifications } from '@/lib/sessionNotifications';
 import { createVenueBoundaryGuard } from '@/lib/venueBoundary';
 import { wearerGuard } from '@/lib/wearerVerification';
 import {
@@ -66,6 +68,7 @@ import {
   trackingService
 } from '@/lib/trackingService';
 import { RPE_LABELS, computeSessionLoadAU } from '@/lib/workload';
+import { drillTargetPercent, formatCountVsTarget, formatDrillTarget } from '@/lib/drillTargets';
 
 /** Rest between drills before the next one starts automatically. */
 const REST_BETWEEN_DRILLS_SECONDS = 180;
@@ -75,6 +78,14 @@ const BOUNDARY_WARN_RATIO = 0.85;
 const BOUNDARY_REARM_RATIO = 0.75;
 /** How long the athlete may stay outside (after warning) before the session stops. */
 const BOUNDARY_GRACE_MS = 10_000;
+/**
+ * In range but saying it runs no session this many times in a row (it reports every ~2 s):
+ * the watch fell out of the session (back on its ready screen). More than one, so a status
+ * sent just before the watch took in START_SESSION doesn't count.
+ */
+const OUT_OF_SYNC_STATUSES = 3;
+/** How long to wait for the watch to report it is back in the session after a rejoin. */
+const REJOIN_CONFIRM_MS = 8_000;
 
 function distanceMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
   const R = 6371000;
@@ -173,6 +184,16 @@ export default function LiveTrackingScreen() {
   // Guard against late/polled packets after session finish
   const sessionEndedRef = useRef(false);
   const hasLivePacketRef = useRef(false);
+  // The session ended on the phone but the watch is still running it (its END was lost,
+  // e.g. while it sat on its "watch was taken off" lock screen): keep re-sending END
+  // whenever the watch shows it's still active, until it stops.
+  const lastEndResendRef = useRef(0);
+  const resendEndIfWatchStillRunning = (nodeId?: string) => {
+    const now = Date.now();
+    if (now - lastEndResendRef.current < 3000) return;
+    lastEndResendRef.current = now;
+    sendSessionEndToWatch(nodeId);
+  };
 
   // Identifies the current run. This screen is a tab, so it stays mounted between
   // sessions: everything tied to the previous run must be cleared when a new one starts.
@@ -228,14 +249,73 @@ export default function LiveTrackingScreen() {
   // Drills the watch says it still holds (from its sync status)
   const [watchPending, setWatchPending] = useState(0);
 
+  // ─── Watch out of sync ───
+  // Connected, but the watch isn't running this session (back on its ready screen: its app
+  // restarted, or it never got START). Not the same as out of range, where the watch keeps
+  // recording. The session is paused until "Reconnect watch" pings the watch and puts it
+  // back into the session where the phone is.
+  const [watchOutOfSync, setWatchOutOfSync] = useState(false);
+  const watchOutOfSyncRef = useRef(false);
+  const [resyncing, setResyncing] = useState(false);
+  const [resyncFeedback, setResyncFeedback] = useState<string | null>(null);
+  // Latest "is the watch in this session" from its status / telemetry
+  const watchInSessionRef = useRef(true);
+  const notInSessionStreakRef = useRef(0);
+  // This screen paused the session because the watch dropped out (resume once it's back)
+  const pausedForResyncRef = useRef(false);
+  // "Continue without watch" chosen: no new hold until the watch is seen in the session again
+  const outOfSyncDismissedRef = useRef(false);
+
+  const markWatchOutOfSync = (outOfSync: boolean) => {
+    watchOutOfSyncRef.current = outOfSync;
+    setWatchOutOfSync(outOfSync);
+  };
+
   // Live BLE telemetry subscription: locks time and sensor data to watch
   useEffect(() => {
     if (!runKey) return;
     let wasConnected = true;
+    // Fresh run: nothing known yet about the watch dropping out
+    watchInSessionRef.current = true;
+    notInSessionStreakRef.current = 0;
+    pausedForResyncRef.current = false;
+    outOfSyncDismissedRef.current = false;
+    markWatchOutOfSync(false);
+    setResyncFeedback(null);
+
+    /** The watch reported whether it runs a session; flags it once it has clearly left this one. */
+    const noteWatchInSession = (inSession: boolean) => {
+      watchInSessionRef.current = inSession;
+      if (inSession) {
+        notInSessionStreakRef.current = 0;
+        outOfSyncDismissedRef.current = false;
+        return;
+      }
+      const st = trackingService.getState();
+      if (!st.isActive || sessionEndedRef.current || watchOutOfSyncRef.current || outOfSyncDismissedRef.current) return;
+      notInSessionStreakRef.current += 1;
+      if (notInSessionStreakRef.current < OUT_OF_SYNC_STATUSES) return;
+      // Hold the session until the watch is back in it
+      markWatchOutOfSync(true);
+      if (!st.isPaused) {
+        pausedForResyncRef.current = true;
+        trackingService.pauseTracking();
+      }
+      Vibration.vibrate([0, 400, 150, 400]);
+      notifySessionEvent(
+        'Watch left the session ⌚',
+        'Your watch is no longer recording this session. Open the app and tap Reconnect watch to continue.'
+      );
+    };
+
     const unsubscribe = startLiveTelemetrySubscription(
       watchNodeId,
       (telemetry) => {
-        if (sessionEndedRef.current) return;
+        if (sessionEndedRef.current) {
+          // Still getting live packets after the end: the watch never got END
+          if (!telemetry.completed) resendEndIfWatchStillRunning(watchNodeId);
+          return;
+        }
         // Drop packets from a different run (e.g. the watch's last packet of the previous session)
         const expectedSid = trackingService.getState().watchSessionId;
         if (telemetry.sid && expectedSid && telemetry.sid !== expectedSid) return;
@@ -258,6 +338,8 @@ export default function LiveTrackingScreen() {
         }
 
         hasLivePacketRef.current = true;
+        // Live packets for this run: the watch is in the session
+        if (telemetry.sid || !expectedSid) noteWatchInSession(true);
         trackingService.updateFromWatch(telemetry);
       },
       undefined,
@@ -265,8 +347,10 @@ export default function LiveTrackingScreen() {
         // Drills the watch recorded on its own while out of range
         onDrillRecord: (record) => trackingService.applyWatchDrillRecord(record),
         onWatchSyncStatus: (status) => {
+          if (sessionEndedRef.current && status.active) resendEndIfWatchStillRunning(watchNodeId);
           setWatchPending(status.pending);
           trackingService.applyWatchSyncStatus(status);
+          noteWatchInSession(status.active);
         },
         onConnectionChange: (connected) => {
           setWatchInRange(connected);
@@ -547,7 +631,116 @@ export default function LiveTrackingScreen() {
     }
   };
 
+  /** The watch is back in the session: lift the hold and carry on together. */
+  const finishResync = () => {
+    notInSessionStreakRef.current = 0;
+    markWatchOutOfSync(false);
+    const st = trackingService.getState();
+    const drill = st.drills[st.currentDrillIndex];
+    // Sensors for the current workout (the rejoin already put the watch on this drill)
+    if (drill) sendActiveWorkoutToWatch(st.currentDrillIndex, drill, getDrillTargetMetrics(drill), watchNodeId);
+    if (pausedForResyncRef.current) {
+      pausedForResyncRef.current = false;
+      trackingService.resumeTracking();
+      sendSessionResumeToWatch(watchNodeId);
+    }
+  };
+
+  /**
+   * "Reconnect watch": 1) ping — the watch must echo this ping's token, which proves the
+   * link works both ways; 2) put the watch back into this session at the phone's time,
+   * drill and totals; 3) wait until the watch reports it is running the session, then resume.
+   */
+  const handleReconnectWatch = async () => {
+    if (resyncing) return;
+    setResyncing(true);
+    try {
+      setResyncFeedback('Pinging watch…');
+      let rtt: number;
+      try {
+        rtt = (await pingWatch(watchNodeId)).rttMs;
+      } catch {
+        setResyncFeedback('Watch didn’t answer. Open the SmartLit app on the watch, keep it next to the phone, then try again.');
+        return;
+      }
+
+      const st = trackingService.getState();
+      if (!st.isActive || sessionEndedRef.current) return;
+      setResyncFeedback(`Watch answered in ${rtt} ms · putting it back in the session…`);
+      watchInSessionRef.current = false;
+      await sendRejoinSessionToWatch(
+        watchNodeId,
+        {
+          sid: st.watchSessionId ?? undefined,
+          title: st.sessionTitle,
+          drillCount: st.drills.length || 1,
+          totalDurationMinutes: st.drills.reduce((sum, d) => sum + (d.durationMinutes || 0), 0),
+          drills: st.drills,
+        },
+        {
+          secs: st.elapsedSeconds,
+          drill: st.currentDrillIndex,
+          drillSecs: st.currentDrillSeconds,
+          // Rejoins paused; the hold is lifted on both devices at the same moment below
+          paused: st.isPaused,
+          steps: st.steps,
+          meters: st.meters,
+          jumps: st.jumps,
+          reps: st.reps,
+          load: st.playerLoadAU,
+          accelerations: st.accelerations,
+        }
+      );
+
+      // The watch reports its status every ~2 s; live packets also count
+      const deadline = Date.now() + REJOIN_CONFIRM_MS;
+      while (Date.now() < deadline && !watchInSessionRef.current) {
+        await new Promise((r) => setTimeout(r, 400));
+      }
+      if (!watchInSessionRef.current) {
+        setResyncFeedback('The watch answered but didn’t rejoin. Try again.');
+        return;
+      }
+      finishResync();
+      Vibration.vibrate(150);
+      setResyncFeedback(null);
+      setPingFeedback('✓ Watch back in the session');
+      setTimeout(() => setPingFeedback(null), 4000);
+    } finally {
+      setResyncing(false);
+    }
+  };
+
+  /** Watch unusable (flat, left behind): carry on with the phone alone. */
+  const handleContinueWithoutWatch = () => {
+    Alert.alert(
+      'Continue without the watch?',
+      'Heart rate, steps and other watch data won’t be recorded until the watch is back in the session.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Continue',
+          onPress: () => {
+            markWatchOutOfSync(false);
+            setResyncFeedback(null);
+            // Don't hold the session again unless the watch rejoins and then drops out again
+            outOfSyncDismissedRef.current = true;
+            if (pausedForResyncRef.current) {
+              pausedForResyncRef.current = false;
+              trackingService.resumeTracking();
+            }
+          },
+        },
+      ]
+    );
+  };
+
   const handlePauseResume = () => {
+    // Resuming needs the watch back in the session first
+    if (state.isPaused && watchOutOfSync) {
+      handleReconnectWatch();
+      return;
+    }
     if (state.isPaused) {
       trackingService.resumeTracking();
       sendSessionResumeToWatch(watchNodeId);
@@ -642,6 +835,13 @@ export default function LiveTrackingScreen() {
     setRestRemaining(null);
     if (sessionEndedRef.current) return;
     handleNextDrill();
+    if (watchOutOfSyncRef.current) {
+      // Next drill waits for the watch: Reconnect resumes it
+      pausedForResyncRef.current = true;
+      Vibration.vibrate([0, 400, 200, 400]);
+      Speech.speak('Rest is over. Reconnect your watch to start the next drill.', { language: 'en-US' });
+      return;
+    }
     trackingService.resumeTracking();
     sendSessionResumeToWatch(watchNodeId);
     Vibration.vibrate([0, 400, 200, 400]);
@@ -829,13 +1029,17 @@ export default function LiveTrackingScreen() {
         subIcon = 'run-fast';
         break;
       case 'jumps':
-        mainValue = `${drillMetrics.jumps}`;
-        subText = `IMU Takeoffs · Total: ${state.jumps}`;
+        mainValue = formatCountVsTarget(drillMetrics.jumps, currentDrillForHook);
+        subText = formatDrillTarget(currentDrillForHook, true)
+          ? `Target ${formatDrillTarget(currentDrillForHook, true)} · ${drillTargetPercent(drillMetrics.jumps, currentDrillForHook)}% done`
+          : `IMU Takeoffs · Total: ${state.jumps}`;
         subIcon = 'human-male-height';
         break;
       case 'reps':
-        mainValue = `${drillMetrics.reps}`;
-        subText = `Counted on the wrist · Total: ${state.reps}`;
+        mainValue = formatCountVsTarget(drillMetrics.reps, currentDrillForHook);
+        subText = formatDrillTarget(currentDrillForHook, true)
+          ? `Target ${formatDrillTarget(currentDrillForHook, true)} · ${drillTargetPercent(drillMetrics.reps, currentDrillForHook)}% done`
+          : `Counted on the wrist · Total: ${state.reps}`;
         subIcon = 'counter';
         break;
       case 'playerLoad':
@@ -879,7 +1083,7 @@ export default function LiveTrackingScreen() {
           </View>
           <View style={{ flex: 1 }}>
             <Text variant="labelSmall" style={[styles.heroMetricLabel, { color: def.color }]}>
-              {def.shortLabel} · REGIME SPECIFIC
+              {def.shortLabel}
             </Text>
             <Text variant="labelSmall" style={{ color: theme.colors.onSurfaceVariant, fontSize: 10 }}>
               {def.label}
@@ -1029,6 +1233,46 @@ export default function LiveTrackingScreen() {
             Watch out of range · it keeps recording and syncs once it is back near the phone
           </Text>
         </View>
+      )}
+      {/* ─── Watch dropped out of the session (back on its ready screen): reconnect to resume ─── */}
+      {watchOutOfSync && state.isActive && (
+        <Surface
+          style={[styles.resyncCard, { backgroundColor: theme.colors.errorContainer }]}
+          elevation={0}
+          accessibilityRole="alert"
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <Icon source="watch-vibrate-off" size={20} color={theme.colors.onErrorContainer} />
+            <Text variant="titleSmall" style={{ fontWeight: '700', color: theme.colors.onErrorContainer, flexShrink: 1 }}>
+              Watch isn’t in this session
+            </Text>
+          </View>
+          <Text variant="bodySmall" style={{ color: theme.colors.onErrorContainer, marginTop: 4 }}>
+            {resyncFeedback ??
+              'The watch went back to its ready screen, so nothing is being recorded. The session is paused until the watch is back. Keep the watch next to the phone and tap Reconnect.'}
+          </Text>
+          <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
+            <Button
+              mode="contained"
+              icon="watch-import"
+              onPress={handleReconnectWatch}
+              loading={resyncing}
+              disabled={resyncing}
+              style={{ flex: 1, borderRadius: 12 }}
+              accessibilityLabel="Reconnect watch and resume session"
+            >
+              Reconnect watch
+            </Button>
+            <Button
+              mode="text"
+              onPress={handleContinueWithoutWatch}
+              disabled={resyncing}
+              textColor={theme.colors.onErrorContainer}
+            >
+              Continue without
+            </Button>
+          </View>
+        </Surface>
       )}
       {watchInRange && state.isActive && state.completedDrills.some((d) => d.watchGap) && (
         <View style={[styles.syncRow, { backgroundColor: '#DBEAFE' }]}>
@@ -1206,6 +1450,18 @@ export default function LiveTrackingScreen() {
             />
           </View>
 
+          {/* Watch movement analytics: sprints, explosive starts, top speed, wrist orientation */}
+          <View style={[styles.targetChip, { backgroundColor: '#FFFFFF', borderColor: '#CBD5E1', marginTop: 8, alignSelf: 'flex-start' }]}>
+            <Icon source="run-fast" size={14} color="#334155" />
+            <Text style={[styles.targetChipText, { color: '#334155', flexShrink: 1 }]}>
+              Sprints {state.sprints} · Accels {state.accelerations} · Top {state.maxSpeedKmh.toFixed(1)} km/h
+              {(() => {
+                const o = liveOrientation(state.wristPitch, state.wristRoll);
+                return o ? ` · Wrist: ${ORIENTATION_INFO[o].label} (${Math.round(state.wristPitch ?? 0)}°)` : '';
+              })()}
+            </Text>
+          </View>
+
           {/* Active Target Metrics Chips */}
           <View style={styles.targetMetricsRow}>
             {targetMetrics.map((mKey) => {
@@ -1290,7 +1546,7 @@ export default function LiveTrackingScreen() {
           <View style={styles.drillHeader}>
             <View style={{ flex: 1 }}>
               <Text variant="labelSmall" style={{ color: theme.colors.onSurfaceVariant }}>
-                DRILL TIMELINE
+                Drill timeline
               </Text>
               <Text
                 variant="titleMedium"
@@ -1355,7 +1611,7 @@ export default function LiveTrackingScreen() {
             )}
             {drillTracksJumps && state.watchJumpsRejected > 0 && (
               <Chip compact icon="alert-circle-outline" textStyle={{ color: '#B45309' }}>
-                {state.watchJumpsRejected} not counted (heart rate didn&apos;t rise)
+                {state.watchJumpsRejected} not counted (not a full jump, or heart rate didn&apos;t rise)
               </Chip>
             )}
 
@@ -1408,21 +1664,21 @@ export default function LiveTrackingScreen() {
 
               <View style={styles.sensorRow}>
                 <View style={styles.sensorCol}>
-                  <Text variant="labelSmall" style={styles.sensorLabel}>SESSION TIME</Text>
+                  <Text variant="labelSmall" style={styles.sensorLabel}>Session time</Text>
                   <Text variant="titleMedium" style={styles.sensorVal}>
                     {formatDuration(state.elapsedSeconds)}
                   </Text>
                 </View>
 
                 <View style={styles.sensorCol}>
-                  <Text variant="labelSmall" style={styles.sensorLabel}>TOTAL STEPS</Text>
+                  <Text variant="labelSmall" style={styles.sensorLabel}>Steps</Text>
                   <Text variant="titleMedium" style={styles.sensorVal}>
                     {state.steps.toLocaleString()}
                   </Text>
                 </View>
 
                 <View style={styles.sensorCol}>
-                  <Text variant="labelSmall" style={styles.sensorLabel}>TOTAL DISTANCE</Text>
+                  <Text variant="labelSmall" style={styles.sensorLabel}>Distance</Text>
                   <Text variant="titleMedium" style={styles.sensorVal}>
                     {formatMeters(state.meters)}
                   </Text>
@@ -1431,14 +1687,14 @@ export default function LiveTrackingScreen() {
 
               <View style={[styles.sensorRow, { marginTop: 12 }]}>
                 <View style={styles.sensorCol}>
-                  <Text variant="labelSmall" style={styles.sensorLabel}>TOTAL JUMPS</Text>
+                  <Text variant="labelSmall" style={styles.sensorLabel}>Jumps</Text>
                   <Text variant="titleMedium" style={styles.sensorVal}>
                     {state.jumps}
                   </Text>
                 </View>
 
                 <View style={styles.sensorCol}>
-                  <Text variant="labelSmall" style={styles.sensorLabel}>CURRENT HR</Text>
+                  <Text variant="labelSmall" style={styles.sensorLabel}>Heart rate</Text>
                   <Text variant="titleMedium" style={[styles.sensorVal, { color: '#D32F2F' }]}>
                     {!state.isWatchOnWrist
                       ? '-- (Off wrist)'
@@ -1449,7 +1705,7 @@ export default function LiveTrackingScreen() {
                 </View>
 
                 <View style={styles.sensorCol}>
-                  <Text variant="labelSmall" style={styles.sensorLabel}>TOTAL LOAD</Text>
+                  <Text variant="labelSmall" style={styles.sensorLabel}>Load</Text>
                   <Text variant="titleMedium" style={[styles.sensorVal, { color: '#F59E0B' }]}>
                     {state.playerLoadAU} AU
                   </Text>
@@ -1473,13 +1729,15 @@ export default function LiveTrackingScreen() {
       >
         <Button
           mode={state.isPaused ? 'contained' : 'outlined'}
-          icon={state.isPaused ? 'play' : 'pause'}
+          icon={state.isPaused ? (watchOutOfSync ? 'watch-import' : 'play') : 'pause'}
           onPress={handlePauseResume}
+          loading={resyncing}
+          disabled={resyncing}
           style={styles.controlButton}
           contentStyle={{ height: 50 }}
           labelStyle={{ fontWeight: '700', fontSize: 15 }}
         >
-          {state.isPaused ? 'Resume Tracking' : 'Pause'}
+          {state.isPaused ? (watchOutOfSync ? 'Reconnect & Resume' : 'Resume Tracking') : 'Pause'}
         </Button>
 
         <Button
@@ -1613,7 +1871,7 @@ export default function LiveTrackingScreen() {
               <View style={styles.summaryStatsRow}>
                 <View style={styles.summaryCol}>
                   <Text variant="labelSmall" style={{ color: theme.colors.onSurfaceVariant }}>
-                    TOTAL TIME
+                    Total time
                   </Text>
                   <Text variant="titleMedium" style={{ fontWeight: '800', color: theme.colors.onSurface }}>
                     {summaryData.durationFormatted}
@@ -1622,7 +1880,7 @@ export default function LiveTrackingScreen() {
 
                 <View style={styles.summaryCol}>
                   <Text variant="labelSmall" style={{ color: theme.colors.onSurfaceVariant }}>
-                    DISTANCE
+                    Distance
                   </Text>
                   <Text variant="titleMedium" style={{ fontWeight: '800', color: theme.colors.primary }}>
                     {formatMeters(summaryData.meters)}
@@ -1631,7 +1889,7 @@ export default function LiveTrackingScreen() {
 
                 <View style={styles.summaryCol}>
                   <Text variant="labelSmall" style={{ color: theme.colors.onSurfaceVariant }}>
-                    TOTAL STEPS
+                    Steps
                   </Text>
                   <Text variant="titleMedium" style={{ fontWeight: '800', color: theme.colors.primary }}>
                     {summaryData.steps.toLocaleString()}
@@ -1651,7 +1909,7 @@ export default function LiveTrackingScreen() {
 
                 <View style={styles.summaryCol}>
                   <Text variant="labelSmall" style={{ color: theme.colors.onSurfaceVariant }}>
-                    AVG HR
+                    Avg HR
                   </Text>
                   <Text variant="titleMedium" style={{ fontWeight: '700', color: '#D32F2F' }}>
                     {summaryData.avgHeartRate} bpm
@@ -1660,7 +1918,7 @@ export default function LiveTrackingScreen() {
 
                 <View style={styles.summaryCol}>
                   <Text variant="labelSmall" style={{ color: theme.colors.onSurfaceVariant }}>
-                    SESSION LOAD
+                    Session load
                   </Text>
                   <Text variant="titleMedium" style={{ fontWeight: '700', color: '#F59E0B' }}>
                     {summaryData.playerLoadAU} AU
@@ -1724,8 +1982,8 @@ export default function LiveTrackingScreen() {
                                 '💨 Avg speed',
                                 `${drill.totalSeconds > 0 ? ((drill.meters / drill.totalSeconds) * 3.6).toFixed(1) : '0.0'} km/h`,
                               ],
-                              jumps: ['⬆ Jumps', `${drill.jumps}`],
-                              reps: ['🔁 Reps', `${drill.reps ?? 0}`],
+                              jumps: ['⬆ Jumps', formatCountVsTarget(drill.jumps, { sets: drill.sets, reps: drill.targetReps })],
+                              reps: ['🔁 Reps', formatCountVsTarget(drill.reps, { sets: drill.sets, reps: drill.targetReps })],
                               playerLoad: ['⚡ Load', `${drill.playerLoadAU} AU`],
                               recovery: ['📉 HR Drop', `-${drill.hrRecoveryDrop} BPM`],
                             };
@@ -1886,9 +2144,8 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   heroMetricLabel: {
-    fontWeight: '800',
-    fontSize: 9,
-    letterSpacing: 0.8,
+    fontWeight: '600',
+    fontSize: 11,
   },
   heroMetricValue: {
     fontWeight: '900',
@@ -1992,9 +2249,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   sensorLabel: {
-    fontWeight: '700',
-    fontSize: 9,
-    letterSpacing: 0.6,
+    fontWeight: '600',
+    fontSize: 11,
     color: '#64748B',
   },
   sensorVal: {
@@ -2012,6 +2268,12 @@ const styles = StyleSheet.create({
   },
   controlButton: {
     flex: 1,
+    borderRadius: 14,
+  },
+  resyncCard: {
+    marginHorizontal: 16,
+    marginBottom: 8,
+    padding: 12,
     borderRadius: 14,
   },
 

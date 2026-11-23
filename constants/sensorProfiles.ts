@@ -10,7 +10,7 @@
 
 import { DrillCategory, normalizeCategory } from './regimes';
 
-export type SensorProfile = 'run' | 'lateral' | 'reps' | 'jump' | 'recovery' | 'stationary' | 'game';
+export type SensorProfile = 'run' | 'lateral' | 'reps' | 'jump' | 'plyo' | 'recovery' | 'stationary' | 'game';
 
 export interface SensorProfileInfo {
   key: SensorProfile;
@@ -45,6 +45,12 @@ export const SENSOR_PROFILES: Record<SensorProfile, SensorProfileInfo> = {
     icon: 'human-male-height',
     sensors: 'Accelerometer jump detection · heart rate · load',
   },
+  plyo: {
+    key: 'plyo',
+    label: 'Plyometric',
+    icon: 'lightning-bolt',
+    sensors: 'Accelerometer jumps & ground-contact time · gyroscope · barometer (box / depth) · heart rate · load',
+  },
   recovery: {
     key: 'recovery',
     label: 'Recovery',
@@ -72,6 +78,7 @@ export const CATEGORY_SENSOR_PROFILE: Record<DrillCategory, SensorProfile> = {
   Running: 'run',
   Strength: 'reps',
   Jumping: 'jump',
+  Plyometrics: 'plyo',
   Agility: 'lateral',
   'Cool-down': 'recovery',
 };

@@ -17,6 +17,7 @@ import {
 } from 'react-native';
 import {
   Avatar,
+  IconButton,
   Button,
   Card,
   Snackbar,
@@ -160,14 +161,18 @@ export default function ResetPasswordScreen() {
 
     // Listen for auth state change
     const { data: authListener } = supabase.auth.onAuthStateChange(
-      async (event, session) => {
+      (event, session) => {
         if (event === 'PASSWORD_RECOVERY' || (session?.user && !sessionReady)) {
           setUserEmail(session?.user?.email ?? null);
-          if (session?.user?.email) {
-            await determineUserRole(session.user.email);
-          }
-          setSessionReady(true);
-          setVerifyingSession(false);
+          // Database calls must not run inside this callback: Supabase holds its login lock
+          // here, and every other request would wait behind it. Run it just after instead.
+          setTimeout(async () => {
+            if (session?.user?.email) {
+              await determineUserRole(session.user.email);
+            }
+            setSessionReady(true);
+            setVerifyingSession(false);
+          }, 0);
         }
       }
     );
@@ -286,7 +291,7 @@ export default function ResetPasswordScreen() {
               variant="headlineSmall"
               style={[styles.appTitle, { color: theme.colors.onBackground }]}
             >
-              Session Expired or Invalid
+              This link has expired
             </Text>
             <Text
               variant="bodyMedium"
@@ -302,7 +307,7 @@ export default function ResetPasswordScreen() {
             style={styles.actionButton}
             contentStyle={styles.buttonContent}
           >
-            Athlete Forgot Password
+            Reset athlete password
           </Button>
 
           <Button
@@ -311,7 +316,7 @@ export default function ResetPasswordScreen() {
             style={styles.actionButton}
             contentStyle={styles.buttonContent}
           >
-            Coach Forgot Password
+            Reset coach password
           </Button>
         </ScrollView>
       </SafeAreaView>
@@ -330,25 +335,16 @@ export default function ResetPasswordScreen() {
           showsVerticalScrollIndicator={false}
         >
           {/* ─── Branding Section ─── */}
-          <View style={styles.brandingSection}>
+          {router.canGoBack() && (
+            <IconButton icon="arrow-left" onPress={() => router.back()} accessibilityLabel="Back" style={{ marginLeft: -12, marginBottom: 8 }} />
+          )}
+          <View style={[styles.brandingSection, { alignItems: 'flex-start', marginBottom: 24 }]}>
             <Avatar.Icon
-              size={72}
+              size={64}
               icon="lock-reset"
-              style={{ backgroundColor: theme.colors.primary }}
-              color={theme.colors.onPrimary}
+              style={{ backgroundColor: theme.colors.primaryContainer }}
+              color={theme.colors.onPrimaryContainer}
             />
-            <Text
-              variant="headlineMedium"
-              style={[styles.appTitle, { color: theme.colors.onBackground }]}
-            >
-              SmartAthlete
-            </Text>
-            <Text
-              variant="bodyMedium"
-              style={{ color: theme.colors.onSurfaceVariant }}
-            >
-              Create New Password
-            </Text>
           </View>
 
           {/* ─── Form Section ─── */}
@@ -426,7 +422,7 @@ export default function ResetPasswordScreen() {
               loading={loading}
               disabled={loading}
             >
-              Update Password
+              Update password
             </Button>
           </View>
         </ScrollView>

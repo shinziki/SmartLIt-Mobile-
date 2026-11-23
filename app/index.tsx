@@ -1,10 +1,11 @@
 import { useRouter } from 'expo-router';
 import { useEffect, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
-import { ActivityIndicator, Avatar, Button, Text, useTheme } from 'react-native-paper';
+import { Image } from 'expo-image';
+import { ActivityIndicator, Icon, Surface, Text, TouchableRipple, useTheme } from 'react-native-paper';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { supabase } from '@/lib/supabase';
-import { getSavedCoachEmail } from '@/lib/coachSession';
+import { clearCoachLogin, getSavedCoachEmail } from '@/lib/coachSession';
 import { coachEntryRoute } from '@/lib/privacyConsent';
 import { findAccountByEmail } from '@/lib/accountLookup';
 import { getSignedInRole, hasStoredAuthSession, saveSignedInRole } from '@/lib/authRole';
@@ -80,9 +81,16 @@ export default function WelcomeScreen() {
             (error) => ({ data: null, error })
           );
           if (cancelled) return;
-          if (coach.data || coach.error) {
-            // (offline: trust the saved coach login)
+          if (coach.error) {
+            // Offline: trust the saved coach login for now
             go('coach');
+            return;
+          }
+          if (coach.data) {
+            // Online but never really signed in: athletes' full names and the profile
+            // picture need a Supabase login, so ask for the password once more
+            await clearCoachLogin();
+            if (!cancelled) router.replace('/coach-sign-in');
             return;
           }
         }
@@ -128,75 +136,95 @@ export default function WelcomeScreen() {
   return (
     <SafeAreaView style={[styles.safeArea, { backgroundColor: theme.colors.background }]}>
       <View style={styles.container}>
-        {/* ─── Branding Header ─── */}
+        {/* ─── Branding ─── */}
         <View style={styles.header}>
-          <Avatar.Icon
-            size={80}
-            icon="run-fast"
-            style={{ backgroundColor: theme.colors.primary }}
-            color={theme.colors.onPrimary}
-          />
-          <Text
-            variant="headlineMedium"
-            style={[styles.title, { color: theme.colors.onBackground }]}
-          >
-            SmartAthlete
+          {/* Same artwork and tile colour as the launcher icon (app.json adaptiveIcon) */}
+          <View style={styles.logoTile} accessible accessibilityRole="image" accessibilityLabel="SmartLit logo">
+            <Image
+              source={require('@/assets/images/android-icon-foreground.png')}
+              style={styles.logoArt}
+              contentFit="contain"
+            />
+          </View>
+          <Text variant="headlineMedium" style={[styles.title, { color: theme.colors.onSurface }]}>
+            SmartLit
           </Text>
-          <Text
-            variant="bodyMedium"
-            style={{ color: theme.colors.onSurfaceVariant }}
-          >
-            EVSU Ormoc · Athletic Management
+          <Text variant="bodyLarge" style={{ color: theme.colors.onSurfaceVariant, textAlign: 'center' }}>
+            Train smarter, track every session.
           </Text>
         </View>
 
-        {/* ─── Role Selection ─── */}
+        {/* ─── Role selection ─── */}
         <View style={styles.roleContainer}>
-          <Text
-            variant="titleMedium"
-            style={[styles.sectionTitle, { color: theme.colors.onBackground }]}
-          >
-            Choose your portal to continue
+          <Text variant="titleMedium" style={[styles.sectionTitle, { color: theme.colors.onSurface }]}>
+            Who are you?
           </Text>
-
-          {/* Athlete Card / Button */}
-          <Button
-            mode="contained"
+          <RoleCard
             icon="account"
+            title="I'm an athlete"
+            body="Join sessions, check in and see how ready you are."
             onPress={() => router.push('/athlete-sign-in')}
-            style={styles.actionButton}
-            contentStyle={styles.actionButtonContent}
-            labelStyle={styles.actionButtonLabel}
-          >
-            Sign in as Athlete
-          </Button>
-
-          {/* Coach Card / Button */}
-          <Button
-            mode="outlined"
+            primary
+          />
+          <RoleCard
             icon="whistle"
+            title="I'm a coach"
+            body="Plan sessions and monitor your team."
             onPress={() => router.push('/coach-sign-in')}
-            style={styles.actionButton}
-            contentStyle={styles.actionButtonContent}
-            labelStyle={styles.actionButtonLabel}
-          >
-            Sign in as Coach
-          </Button>
+          />
         </View>
 
         {/* ─── Footer ─── */}
         <View style={styles.footer}>
-          <Text
-            variant="bodySmall"
-            style={{ color: theme.colors.onSurfaceVariant, textAlign: 'center' }}
-          >
-            Data protected under RA 10173 (Data Privacy Act)
+          <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }}>
+            © 2026 SmartLit. All Rights Reserved
           </Text>
         </View>
       </View>
     </SafeAreaView>
   );
 }
+
+/** Large tappable card for choosing a role: icon, title and one line about it. */
+function RoleCard({
+  icon,
+  title,
+  body,
+  onPress,
+  primary,
+}: {
+  icon: string;
+  title: string;
+  body: string;
+  onPress: () => void;
+  primary?: boolean;
+}) {
+  const theme = useTheme();
+  const bg = primary ? theme.colors.primaryContainer : theme.colors.elevation.level2;
+  const fg = primary ? theme.colors.onPrimaryContainer : theme.colors.onSurface;
+  return (
+    <Surface elevation={0} style={[styles.roleCard, { backgroundColor: bg }]}>
+      <TouchableRipple onPress={onPress} style={styles.roleCard} accessibilityRole="button" accessibilityLabel={title}>
+        <View style={styles.roleInner}>
+          <View style={[styles.roleIcon, { backgroundColor: primary ? theme.colors.primary : theme.colors.secondaryContainer }]}>
+            <Icon source={icon} size={24} color={primary ? theme.colors.onPrimary : theme.colors.onSecondaryContainer} />
+          </View>
+          <View style={{ flex: 1, gap: 2 }}>
+            <Text variant="titleMedium" style={{ color: fg, fontWeight: '600' }}>
+              {title}
+            </Text>
+            <Text variant="bodyMedium" style={{ color: primary ? fg : theme.colors.onSurfaceVariant }}>
+              {body}
+            </Text>
+          </View>
+          <Icon source="chevron-right" size={24} color={fg} />
+        </View>
+      </TouchableRipple>
+    </Surface>
+  );
+}
+
+const LOGO_SIZE = 96;
 
 const styles = StyleSheet.create({
   safeArea: {
@@ -213,40 +241,65 @@ const styles = StyleSheet.create({
   },
   container: {
     flex: 1,
-    paddingHorizontal: 24,
-    paddingVertical: 32,
+    paddingHorizontal: 16,
+    paddingVertical: 24,
     justifyContent: 'space-between',
   },
   header: {
     alignItems: 'center',
-    marginTop: 32,
+    marginTop: 40,
+    gap: 4,
+  },
+  // Launcher-icon look: dark circle, artwork cropped to the adaptive icon's visible
+  // area (the middle 72 of its 108 units, so the art is drawn at 1.5× and centred)
+  logoTile: {
+    width: LOGO_SIZE,
+    height: LOGO_SIZE,
+    borderRadius: LOGO_SIZE / 2,
+    backgroundColor: '#05080A',
+    overflow: 'hidden',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  logoArt: {
+    width: LOGO_SIZE * 1.5,
+    height: LOGO_SIZE * 1.5,
   },
   title: {
-    fontWeight: '700',
+    fontWeight: '600',
     marginTop: 16,
-    marginBottom: 4,
   },
   roleContainer: {
     width: '100%',
-    gap: 16,
+    gap: 12,
   },
   sectionTitle: {
-    textAlign: 'center',
-    marginBottom: 8,
     fontWeight: '600',
+    marginBottom: 4,
+    marginLeft: 4,
   },
-  actionButton: {
+  roleCard: {
+    borderRadius: 28,
+    overflow: 'hidden',
+  },
+  roleInner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 16,
+    padding: 20,
+  },
+  roleIcon: {
+    width: 48,
+    height: 48,
     borderRadius: 24,
-  },
-  actionButtonContent: {
-    paddingVertical: 8,
-  },
-  actionButtonLabel: {
-    fontSize: 16,
-    fontWeight: '600',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   footer: {
+    flexDirection: 'row',
     alignItems: 'center',
-    paddingBottom: 8,
+    justifyContent: 'center',
+    gap: 6,
+    paddingTop: 8,
   },
 });

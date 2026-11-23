@@ -22,6 +22,7 @@ import {
   MIN_FACE_BRIGHTNESS,
   MIN_FACE_SHARPNESS,
   prepareImage,
+  rememberLiveFace,
   SAME_PERSON_THRESHOLD,
   similarity,
 } from '@/lib/faceMatch';
@@ -42,6 +43,13 @@ const TURN_ATTEMPTS = 3;
  * cameras never get sharper or brighter), with the exposure evened out.
  */
 const MAX_QUALITY_RETRIES = 4;
+/**
+ * A shot this close below the threshold counts as half an attempt: on a low-end camera
+ * it's usually the right person in poor conditions, so it gets more tries.
+ */
+const NEAR_MISS_MARGIN = 0.06;
+/** The face must fill at least this much of the picture's width (wide-angle front cameras: keep low). */
+const MIN_FACE_WIDTH = 0.2;
 /** Head turned at least this many degrees counts as the "turn your head" step. */
 const TURN_DEGREES = 20;
 /** "Looking straight" = turned less than this. */
@@ -115,7 +123,9 @@ export default function FaceCheckModal() {
         let shot;
         try {
           // Higher quality keeps more detail from low-end front cameras (less JPEG blur)
-          shot = await cam.takePictureAsync({ quality: 0.8, shutterSound: false, skipProcessing: false });
+          // 0.7: still plenty of detail for a 112 px face, and noticeably quicker to save on
+          // slow phones (more tries before the time runs out)
+          shot = await cam.takePictureAsync({ quality: 0.7, shutterSound: false, skipProcessing: false });
         } catch {
           await new Promise((r) => setTimeout(r, 300));
           continue;
@@ -134,7 +144,7 @@ export default function FaceCheckModal() {
           continue;
         }
         const face = faces[0];
-        if (face.frame.width < image.width * 0.25) {
+        if (face.frame.width < image.width * MIN_FACE_WIDTH) {
           setHint('Move the phone closer to your face');
           continue;
         }
@@ -193,7 +203,7 @@ export default function FaceCheckModal() {
             setHint('Now slowly turn your head to the side');
             continue;
           }
-          attempts += 1;
+          attempts += score >= FACE_MATCH_THRESHOLD - NEAR_MISS_MARGIN ? 0.5 : 1;
           if (attempts >= MATCH_ATTEMPTS) return finish(fail('face_mismatch'));
           setHint(
             attempts >= 2
@@ -222,6 +232,8 @@ export default function FaceCheckModal() {
           continue;
         }
         lockProfilePhoto();
+        // This phone's camera view of the athlete: a reference for quicker checks next time
+        if (straightFp) rememberLiveFace(profile, straightFp).catch(() => undefined);
         return finish({ ok: true });
       }
     })().catch(() => finish(fail('no_face')));

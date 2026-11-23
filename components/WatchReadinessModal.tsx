@@ -9,7 +9,6 @@ import {
 import {
   ActivityIndicator,
   Button,
-  Card,
   Chip,
   Divider,
   Icon,
@@ -38,9 +37,8 @@ import { cancelSessionReminders } from '@/lib/sessionReminders';
 import { trackingService } from '@/lib/trackingService';
 import { useNow } from '@/lib/useNow';
 import {
-  authenticateOwner,
+  authenticateOwnerOnce,
   rememberVerifiedForSession,
-  sessionVerifyKey,
   verifyWearer,
   wasVerifiedForSession,
 } from '@/lib/wearerVerification';
@@ -194,7 +192,7 @@ export default function WatchReadinessModal({
   const handleFindWatch = async () => {
     setFindingWatch(true);
     setPingError(null);
-    setStatusMsg('Searching for nearby SmartAthlete watch…');
+    setStatusMsg('Searching for nearby SmartLit watch…');
     try {
       const found = await findNearbyWatch((msg) => setStatusMsg(msg));
       if (found) {
@@ -216,7 +214,7 @@ export default function WatchReadinessModal({
           );
         }
       } else {
-        setPingError('No SmartAthlete watch found nearby. Check that watch display is on.');
+        setPingError('No SmartLit watch found nearby. Check that watch display is on.');
         setStatusMsg(null);
       }
     } catch (err: any) {
@@ -235,19 +233,23 @@ export default function WatchReadinessModal({
 
     // The athlete proves it's them once per session: the face check at check-in counts
     // here too (and when Start is pressed again after an error), so no second check
-    const verifyKey = sessionVerifyKey(schedule);
-    if (!(await wasVerifiedForSession(verifyKey))) {
-      // Not verified yet (e.g. no check-in on this phone): phone next to the watch + face check
+    if (!(await wasVerifiedForSession(schedule))) {
+      // Not verified yet (e.g. no check-in on this phone): phone next to the watch + face check.
+      // After an error, pressing Start again only retries the watch part (face kept 10 min).
       setStatusMsg('Verifying it’s you wearing the watch…');
       let verified = deviceLink?.watch_node_id
         ? await verifyWearer({
             watchNodeId: deviceLink.watch_node_id,
             promptMessage: 'Verify it’s you before starting',
+            reuseRecentFace: true,
           })
-        : await authenticateOwner('Verify it’s you before starting');
+        : await authenticateOwnerOnce('Verify it’s you before starting');
       // Watch not reachable: the face check alone is still required
-      if (!verified.ok && verified.reason === 'watch_not_connected') {
-        verified = await authenticateOwner('Verify it’s you before starting');
+      // A successful ping just now also proves the watch is right here: Bluetooth signal
+      // readings glitch on some phones, which shouldn't make the athlete verify again
+      const watchJustAnswered = !!pingResult;
+      if (!verified.ok && (verified.reason === 'watch_not_connected' || (verified.reason === 'phone_far' && watchJustAnswered))) {
+        verified = await authenticateOwnerOnce('Verify it’s you before starting');
       }
       setStatusMsg(null);
       if (!verified.ok) {
@@ -255,7 +257,7 @@ export default function WatchReadinessModal({
         setStartingSession(false);
         return;
       }
-      await rememberVerifiedForSession(verifyKey);
+      await rememberVerifiedForSession(schedule);
     }
     // Starting now: no "start your session" reminders for it any more
     cancelSessionReminders(schedule?.id).catch(() => undefined);
@@ -402,7 +404,7 @@ export default function WatchReadinessModal({
                     variant="labelSmall"
                     style={{ color: theme.colors.onSurfaceVariant, fontWeight: '600' }}
                   >
-                    LINKED DEVICE
+                    Linked watch
                   </Text>
                   <Text
                     variant="titleSmall"
@@ -423,7 +425,7 @@ export default function WatchReadinessModal({
               </View>
               {linkStatus === 'disconnected' && (
                 <Text variant="labelSmall" style={{ color: '#92400E', marginTop: 6 }}>
-                  Open SmartAthlete on the watch and keep it near the phone — it reconnects
+                  Open SmartLit on the watch and keep it near the phone — it reconnects
                   automatically (no internet needed).
                 </Text>
               )}
@@ -567,7 +569,7 @@ export default function WatchReadinessModal({
               <View style={styles.checkItem}>
                 <Icon source="check-circle-outline" size={18} color="#2E7D32" />
                 <Text variant="bodySmall" style={styles.checkItemText}>
-                  <Text style={{ fontWeight: '700' }}>Open SmartAthlete on watch: </Text>
+                  <Text style={{ fontWeight: '700' }}>Open SmartLit on watch: </Text>
                   Ensure watch display shows the active session.
                 </Text>
               </View>
@@ -720,114 +722,78 @@ export function WatchTrackingCard({
     ? { canStart: true, reason: 'ok' as const, startsAt: null }
     : getSessionStartGate(schedule, now);
 
+  const linked = !!deviceLink;
+  const statusText = deviceLink
+    ? `${deviceLink.watch_name || 'Wear OS watch'} · ${
+        linkStatus === 'connected'
+          ? 'Connected'
+          : linkStatus === 'connecting'
+          ? 'Connecting…'
+          : linkStatus === 'disconnected'
+          ? 'Not in range'
+          : 'Linked'
+      }`
+    : 'Pair your watch so your training is recorded';
+
   return (
-    <Card
-      mode="outlined"
+    <View
       style={[
         styles.trackingCard,
-        {
-          borderColor: deviceLink ? '#A5D6A7' : theme.colors.outlineVariant,
-          backgroundColor: deviceLink ? '#F1F8F4' : theme.colors.elevation.level1,
-        },
+        { backgroundColor: theme.colors.elevation.level3 },
       ]}
     >
-      <Card.Content style={styles.trackingCardContent}>
-        <View style={styles.trackingLeft}>
-          <View
-            style={[
-              styles.trackingIconBadge,
-              {
-                backgroundColor: deviceLink ? '#E8F5E9' : theme.colors.elevation.level2,
-              },
-            ]}
-          >
-            <Icon
-              source={deviceLink ? 'watch-vibrate' : 'watch-variant'}
-              size={24}
-              color={deviceLink ? '#2E7D32' : theme.colors.onSurfaceVariant}
-            />
-          </View>
-
-          <View style={{ flex: 1 }}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-              <Text
-                variant="titleSmall"
-                style={{
-                  color: deviceLink ? '#1B5E3B' : theme.colors.onSurface,
-                  fontWeight: '700',
-                }}
-              >
-                {deviceLink ? 'Smartwatch Ready' : 'Smartwatch Required'}
-              </Text>
-              <View
-                style={[
-                  styles.pulseDot,
-                  { backgroundColor: deviceLink ? '#2E7D32' : '#FF9800' },
-                ]}
-              />
-            </View>
-
-            <Text
-              variant="bodySmall"
-              style={{
-                color: deviceLink ? '#2E7D32' : theme.colors.onSurfaceVariant,
-                marginTop: 2,
-              }}
-            >
-              {deviceLink
-                ? `${deviceLink.watch_name || 'Wear OS'} · ${
-                    linkStatus === 'connected'
-                      ? 'Connected'
-                      : linkStatus === 'connecting'
-                      ? 'Connecting…'
-                      : linkStatus === 'disconnected'
-                      ? 'Not in range'
-                      : 'Linked'
-                  }`
-                : 'Pair watch to capture movement telemetry'}
-            </Text>
-          </View>
+      <View style={styles.trackingLeft}>
+        <View
+          style={[
+            styles.trackingIconBadge,
+            { backgroundColor: linked ? theme.colors.primaryContainer : theme.colors.surfaceVariant },
+          ]}
+        >
+          <Icon
+            source={linked ? 'watch-vibrate' : 'watch-variant'}
+            size={22}
+            color={linked ? theme.colors.onPrimaryContainer : theme.colors.onSurfaceVariant}
+          />
         </View>
+        <View style={{ flex: 1 }}>
+          <Text variant="titleSmall" style={{ color: theme.colors.onSurface, fontWeight: '600' }}>
+            {linked ? 'Watch ready' : 'Watch needed'}
+          </Text>
+          <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }} numberOfLines={2}>
+            {statusText}
+          </Text>
+        </View>
+        {linked ? (
+          <IconButton
+            icon="information-outline"
+            size={20}
+            onPress={onVerifyPress}
+            accessibilityLabel="Check watch readiness"
+            style={{ margin: 0 }}
+          />
+        ) : null}
+      </View>
 
-        {deviceLink ? (
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-            <Button
-              mode="contained"
-              compact
-              icon="run-fast"
-              onPress={onLiveTrackingPress || (() => router.push('/athlete/live-tracking' as any))}
-              disabled={!gate.canStart}
-              style={{ borderRadius: 10 }}
-              labelStyle={{ fontSize: 11, fontWeight: '700' }}
-            >
-              {gate.reason === 'early' && gate.startsAt
-                ? `Starts ${fmtClock(gate.startsAt)}`
-                : gate.reason === 'ended'
-                ? 'Ended'
-                : 'Live Tracker'}
-            </Button>
-            <IconButton
-              icon="information-outline"
-              size={18}
-              onPress={onVerifyPress}
-              accessibilityLabel="Check watch readiness"
-              style={{ margin: 0 }}
-            />
-          </View>
-        ) : (
-          <Button
-            mode="contained"
-            compact
-            icon="plus"
-            onPress={onSetupPress}
-            style={{ borderRadius: 10 }}
-            labelStyle={{ fontSize: 11, fontWeight: '700' }}
-          >
-            Pair Watch
-          </Button>
-        )}
-      </Card.Content>
-    </Card>
+      {linked ? (
+        <Button
+          mode="contained"
+          icon="play"
+          onPress={onLiveTrackingPress || (() => router.push('/athlete/live-tracking' as any))}
+          disabled={!gate.canStart}
+          contentStyle={{ height: 44 }}
+        >
+          {gate.reason === 'early' && gate.startsAt
+            ? `Starts at ${fmtClock(gate.startsAt)}`
+            : gate.reason === 'ended'
+            ? 'Session ended'
+            : 'Start training'}
+        </Button>
+      ) : (
+        <Button mode="contained-tonal" icon="plus" onPress={onSetupPress} contentStyle={{ height: 44 }}>
+          Pair watch
+        </Button>
+      )}
+    </View>
   );
 }
 
@@ -932,7 +898,8 @@ const styles = StyleSheet.create({
   // Companion Card Styles
   trackingCard: {
     borderRadius: 16,
-    borderWidth: 1,
+    padding: 12,
+    gap: 12,
   },
   trackingCardContent: {
     flexDirection: 'row',
@@ -942,7 +909,6 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
   },
   trackingLeft: {
-    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,

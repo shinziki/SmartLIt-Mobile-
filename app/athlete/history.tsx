@@ -1,14 +1,22 @@
 import AcwrLegend from '@/components/AcwrLegend';
+import PerformanceTrends from '@/components/PerformanceTrends';
+import OrientationBar from '@/components/OrientationBar';
 import {
   fetchAthleteSessionHistory,
+  getCurrentAthleteRecord,
+  getPendingSessionResults,
   SessionMetricRecord,
+  subscribeLocalResults,
 } from '@/lib/sessionService';
 import { computeWorkload, getAcwrZone, getSessionIntensity } from '@/lib/workload';
 import { useFocusEffect } from '@react-navigation/native';
-import React, { useCallback, useMemo, useState } from 'react';
-import { RefreshControl, ScrollView, StyleSheet, View } from 'react-native';
-import { ActivityIndicator, Card, Icon, Text, TouchableRipple, useTheme } from 'react-native-paper';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { RefreshControl, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Card, Icon, SegmentedButtons, Text, TouchableRipple, useTheme } from 'react-native-paper';
+import GrowBar from '@/components/ui/GrowBar';
+import { Banner, EmptyState, M3Card, ScreenHeader } from '@/components/ui/m3';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { RevealScrollView } from '@/components/ui/Reveal';
 
 // ─── Helpers ─────────────────────────────────────────────────
 
@@ -156,7 +164,7 @@ function WeeklyLoadChart({ buckets }: { buckets: WeekBucket[] }) {
       </View>
 
       <View style={chartStyles.plot}>
-        {buckets.map((b) => {
+        {buckets.map((b, i) => {
           const barHeight =
             b.total > 0 ? Math.max(8, (b.total / max) * (PLOT_HEIGHT - VALUE_LABEL_SPACE)) : 4;
           return (
@@ -178,11 +186,12 @@ function WeeklyLoadChart({ buckets }: { buckets: WeekBucket[] }) {
                   {Math.round(b.total).toLocaleString()}
                 </Text>
               ) : null}
-              <View
+              <GrowBar
+                length={barHeight}
+                delay={i * 30}
                 style={[
                   chartStyles.bar,
                   {
-                    height: barHeight,
                     backgroundColor:
                       b.total === 0 || b.acwr === null
                         ? theme.colors.surfaceVariant
@@ -295,14 +304,7 @@ function Stat({
     <View style={sessionStyles.stat}>
       <View style={sessionStyles.statLabelRow}>
         <Icon source={icon} size={12} color={theme.colors.onSurfaceVariant} />
-        <Text
-          style={{
-            color: theme.colors.onSurfaceVariant,
-            fontSize: 10,
-            fontWeight: '600',
-            letterSpacing: 0.6,
-          }}
-        >
+        <Text variant="labelSmall" style={{ color: theme.colors.onSurfaceVariant }}>
           {label}
         </Text>
       </View>
@@ -334,30 +336,16 @@ function SessionCard({ record }: { record: SessionMetricRecord }) {
 
   return (
     <Card
-      mode="elevated"
-      style={[
-        sessionStyles.card,
-        {
-          backgroundColor: theme.colors.elevation.level1,
-          borderLeftWidth: intensity ? 5 : 0,
-          borderLeftColor: intensity?.color,
-        },
-      ]}
+      mode="contained"
+      style={[sessionStyles.card, { backgroundColor: theme.colors.elevation.level2 }]}
     >
       <Card.Content style={sessionStyles.content}>
         <View style={sessionStyles.headerRow}>
           <View style={[sessionStyles.dateBadge, { backgroundColor: theme.colors.primaryContainer }]}>
-            <Text style={{ color: theme.colors.primary, fontSize: 18, fontWeight: '800' }}>
+            <Text style={{ color: theme.colors.onPrimaryContainer, fontSize: 18, fontWeight: '700' }}>
               {date.day}
             </Text>
-            <Text
-              style={{
-                color: theme.colors.primary,
-                fontSize: 10,
-                fontWeight: '700',
-                letterSpacing: 0.8,
-              }}
-            >
+            <Text variant="labelSmall" style={{ color: theme.colors.onPrimaryContainer }}>
               {date.month}
             </Text>
           </View>
@@ -374,6 +362,14 @@ function SessionCard({ record }: { record: SessionMetricRecord }) {
               {date.time} · {formatDuration(record.totalSeconds)}
               {record.watchName ? ` · ${record.watchName}` : ''}
             </Text>
+            {record.pending && (
+              <View style={sessionStyles.pendingRow}>
+                <Icon source="cloud-upload-outline" size={13} color={theme.colors.tertiary} />
+                <Text variant="labelMedium" style={{ color: theme.colors.tertiary }}>
+                  Waiting to upload
+                </Text>
+              </View>
+            )}
             {intensity && (
               <View
                 style={[
@@ -398,15 +394,8 @@ function SessionCard({ record }: { record: SessionMetricRecord }) {
             >
               {Math.round(record.playerLoadAU)}
             </Text>
-            <Text
-              style={{
-                color: theme.colors.onSurfaceVariant,
-                fontSize: 10,
-                fontWeight: '600',
-                letterSpacing: 0.6,
-              }}
-            >
-              LOAD AU
+            <Text variant="labelSmall" style={{ color: theme.colors.onSurfaceVariant }}>
+              AU
             </Text>
           </View>
         </View>
@@ -414,16 +403,35 @@ function SessionCard({ record }: { record: SessionMetricRecord }) {
         <View style={[sessionStyles.divider, { backgroundColor: theme.colors.outlineVariant }]} />
 
         <View style={sessionStyles.statsRow}>
-          <Stat icon="shoe-print" label="STEPS" value={record.steps.toLocaleString()} />
-          <Stat icon="map-marker-distance" label="DISTANCE" value={distance.value} unit={distance.unit} />
-          <Stat icon="arrow-up-bold" label="JUMPS" value={String(record.jumps)} />
+          <Stat icon="shoe-print" label="Steps" value={record.steps.toLocaleString()} />
+          <Stat icon="map-marker-distance" label="Distance" value={distance.value} unit={distance.unit} />
+          <Stat icon="arrow-up-bold" label="Jumps" value={String(record.jumps)} />
           <Stat
             icon="heart-pulse"
-            label="AVG HR"
+            label="Avg HR"
             value={record.avgHeartRate > 0 ? String(record.avgHeartRate) : '--'}
             unit={record.avgHeartRate > 0 ? 'bpm' : undefined}
           />
         </View>
+        {(record.sprints != null || record.accelerations != null) && (
+          <View style={sessionStyles.statsRow}>
+            <Stat icon="run-fast" label="Sprints" value={String(record.sprints ?? 0)} />
+            <Stat icon="speedometer" label="Accels" value={String(record.accelerations ?? 0)} />
+            <Stat
+              icon="speedometer-medium"
+              label="Top speed"
+              value={record.maxSpeedKmh ? record.maxSpeedKmh.toFixed(1) : '--'}
+              unit={record.maxSpeedKmh ? 'km/h' : undefined}
+            />
+            <Stat
+              icon="gauge"
+              label="Intensity"
+              value={record.totalSeconds >= 60 ? String(Math.round(record.meters / (record.totalSeconds / 60))) : '--'}
+              unit={record.totalSeconds >= 60 ? 'm/min' : undefined}
+            />
+          </View>
+        )}
+        <OrientationBar value={record.orientationSecs} />
       </Card.Content>
     </Card>
   );
@@ -456,6 +464,7 @@ const sessionStyles = StyleSheet.create({
   },
   titleGroup: { flex: 1 },
   loadBlock: { alignItems: 'flex-end' },
+  pendingRow: { flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 4 },
   divider: { height: StyleSheet.hairlineWidth },
   statsRow: { flexDirection: 'row', justifyContent: 'space-between' },
   stat: { gap: 2, flex: 1 },
@@ -580,8 +589,21 @@ export default function HistoryScreen() {
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
-    const { data, error: err } = await fetchAthleteSessionHistory();
-    setRecords(data);
+    const athlete = await getCurrentAthleteRecord().catch(() => null);
+    const [{ data, error: err }, pending] = await Promise.all([
+      fetchAthleteSessionHistory(athlete?.id),
+      getPendingSessionResults(athlete?.id),
+    ]);
+    setRecords((prev) => {
+      // No connection: keep what was shown before rather than an empty list
+      const server = err ? prev.filter((r) => !r.pending) : data;
+      // A result waiting to upload, unless the server already has it
+      const onServer = new Set(server.map((r) => new Date(r.completedAt).getTime()));
+      const waiting = pending.filter((r) => !onServer.has(new Date(r.completedAt).getTime()));
+      return [...waiting, ...server].sort(
+        (a, b) => new Date(b.completedAt).getTime() - new Date(a.completedAt).getTime()
+      );
+    });
     setError(err ?? null);
     setLoading(false);
     setRefreshing(false);
@@ -593,13 +615,21 @@ export default function HistoryScreen() {
     }, [load])
   );
 
+  // A session just finished, or its result reached the server: show it without a refresh
+  useEffect(() => subscribeLocalResults(() => load()), [load]);
+
   const weeklyBuckets = useMemo(() => buildWeeklyLoad(records), [records]);
   const groups = useMemo(() => groupByDate(records), [records]);
   const [expandedMap, setExpandedMap] = useState<Record<string, boolean>>({});
+  const [trendView, setTrendView] = useState<'load' | 'performance'>('load');
 
   return (
-    <SafeAreaView style={[styles.safeArea, { backgroundColor: theme.colors.background }]}>
-      <ScrollView
+    <SafeAreaView edges={['top']} style={[styles.safeArea, { backgroundColor: theme.colors.background }]}>
+      <ScreenHeader
+        title="History"
+        subtitle={records.length ? `${records.length} session${records.length === 1 ? '' : 's'}` : undefined}
+      />
+      <RevealScrollView
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
         refreshControl={
@@ -609,55 +639,34 @@ export default function HistoryScreen() {
               setRefreshing(true);
               load();
             }}
+            colors={[theme.colors.primary]}
           />
         }
       >
-        <View>
-          <Text
-            variant="headlineLarge"
-            style={[styles.pageTitle, { color: theme.colors.onBackground }]}
-          >
-            Activity history
-          </Text>
-          <Text variant="bodyMedium" style={{ color: theme.colors.onSurfaceVariant }}>
-            {records.length} completed session{records.length === 1 ? '' : 's'}
-          </Text>
-        </View>
+        {records.length > 0 && (
+          <M3Card contentStyle={{ gap: 12 }}>
+            <SegmentedButtons
+              value={trendView}
+              onValueChange={(v) => setTrendView(v as 'load' | 'performance')}
+              density="small"
+              buttons={[
+                { value: 'load', label: 'Weekly load' },
+                { value: 'performance', label: 'Performance' },
+              ]}
+            />
+            {trendView === 'load' ? <WeeklyLoadChart buckets={weeklyBuckets} /> : <PerformanceTrends records={records} />}
+          </M3Card>
+        )}
 
-        <Card
-          mode="elevated"
-          style={[styles.trendCard, { backgroundColor: theme.colors.elevation.level1 }]}
-        >
-          <Card.Content>
-            <Text
-              variant="titleSmall"
-              style={{ color: theme.colors.onSurface, fontWeight: '600' }}
-            >
-              Weekly load trend
-            </Text>
-            <WeeklyLoadChart buckets={weeklyBuckets} />
-          </Card.Content>
-        </Card>
-
+        {!loading && error && records.length > 0 && (
+          <Banner icon="wifi-off" tone="neutral" text="Offline. Showing what’s saved on this phone." />
+        )}
         {loading ? (
           <ActivityIndicator style={{ marginTop: 24 }} />
-        ) : error ? (
-          <Text style={{ color: theme.colors.error, textAlign: 'center' }}>
-            Couldn&apos;t load history: {error}
-          </Text>
+        ) : error && records.length === 0 ? (
+          <EmptyState icon="cloud-alert-outline" title="Couldn’t load history" body={error} action={{ label: 'Try again', icon: 'refresh', onPress: load }} />
         ) : records.length === 0 ? (
-          <View style={styles.emptyList}>
-            <Icon source="history" size={40} color={theme.colors.onSurfaceVariant} />
-            <Text variant="titleSmall" style={{ color: theme.colors.onSurface, fontWeight: '600' }}>
-              No sessions yet
-            </Text>
-            <Text
-              variant="bodySmall"
-              style={{ color: theme.colors.onSurfaceVariant, textAlign: 'center' }}
-            >
-              Completed tracking sessions will show up here.
-            </Text>
-          </View>
+          <EmptyState icon="history" title="No sessions yet" body="Sessions you finish with your watch show up here." style={{ paddingTop: 48 }} />
         ) : (
           groups.map((g, i) => {
             // Most recent day is expanded by default; others collapsed.
@@ -672,7 +681,7 @@ export default function HistoryScreen() {
             );
           })
         )}
-      </ScrollView>
+      </RevealScrollView>
     </SafeAreaView>
   );
 }
@@ -681,7 +690,7 @@ export default function HistoryScreen() {
 
 const styles = StyleSheet.create({
   safeArea: { flex: 1 },
-  scrollContent: { padding: 20, paddingBottom: 32, gap: 16 },
+  scrollContent: { padding: 16, paddingTop: 4, paddingBottom: 32, gap: 12 },
   pageTitle: { fontWeight: '700' },
   trendCard: { borderRadius: 20 },
   emptyList: { alignItems: 'center', gap: 6, paddingVertical: 32 },

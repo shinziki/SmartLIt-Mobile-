@@ -7,6 +7,7 @@ import {
 } from '@/constants/regimes';
 import { CATEGORY_SENSOR_PROFILE, SENSOR_PROFILES } from '@/constants/sensorProfiles';
 import { WORKOUT_SUGGESTIONS } from '@/constants/workouts';
+import { drillCountUnit, drillHasSetsReps, drillTargetTotal } from '@/lib/drillTargets';
 import React, { useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 import {
@@ -32,7 +33,14 @@ export interface DrillItem {
   durationMinutes: number;
   category: DrillCategory;
   workouts?: string[];
+  /** Optional target for Strength / Jumping / Plyometrics drills (see lib/drillTargets.ts) */
+  sets?: number;
+  reps?: number;
+  restSeconds?: number;
 }
+
+/** First sets × reps the coach gets when adding a target */
+const DEFAULT_TARGET = { sets: 3, reps: 10, restSeconds: 60 };
 
 interface DrillsEditorProps {
   drills: DrillItem[];
@@ -67,6 +75,12 @@ export const CATEGORY_CONFIG: Record<
     icon: 'human-male-height',
     color: '#6A1B9A',
     bgColor: '#E1BEE7',
+  },
+  Plyometrics: {
+    label: 'Plyometrics',
+    icon: 'lightning-bolt',
+    color: '#BE185D',
+    bgColor: '#FCE7F3',
   },
   Agility: {
     label: 'Agility',
@@ -241,8 +255,13 @@ export default function DrillsEditor({ drills, onChangeDrills }: DrillsEditorPro
               config={CATEGORY_CONFIG}
               selected={drill.category}
               onSelect={(cat) => {
-                // A new category means a new workout list, so clear the old picks
-                handleUpdateDrill(drill.id, { category: cat, workouts: [] });
+                // A new category means a new workout list, so clear the old picks; sets × reps
+                // only fit drill types the watch counts
+                handleUpdateDrill(drill.id, {
+                  category: cat,
+                  workouts: [],
+                  ...(drillHasSetsReps(cat) ? {} : { sets: undefined, reps: undefined, restSeconds: undefined }),
+                });
               }}
             />
 
@@ -382,6 +401,15 @@ export default function DrillsEditor({ drills, onChangeDrills }: DrillsEditorPro
                 })}
               </View>
             </View>
+
+            {/* Optional sets × reps target (drills the watch counts) */}
+            {drillHasSetsReps(drill.category) && (
+              <SetsRepsEditor
+                drill={drill}
+                color={catConfig.color}
+                onChange={(updates) => handleUpdateDrill(drill.id, updates)}
+              />
+            )}
           </Surface>
         );
       })}
@@ -425,6 +453,145 @@ export default function DrillsEditor({ drills, onChangeDrills }: DrillsEditorPro
       >
         Add drill
       </Button>
+    </View>
+  );
+}
+
+// ─── Sets × reps ──────────────────────────────────────────────
+
+function SetsRepsEditor({
+  drill,
+  color,
+  onChange,
+}: {
+  drill: DrillItem;
+  color: string;
+  onChange: (updates: Partial<DrillItem>) => void;
+}) {
+  const theme = useTheme();
+  const unit = drillCountUnit(drill.category);
+  const total = drillTargetTotal(drill);
+
+  if (total == null) {
+    return (
+      <Button
+        mode="outlined"
+        icon="counter"
+        compact
+        onPress={() => onChange(DEFAULT_TARGET)}
+        style={styles.addTargetButton}
+        textColor={color}
+      >
+        Add sets & {unit} (optional)
+      </Button>
+    );
+  }
+
+  return (
+    <View style={[styles.targetBox, { borderColor: color + '55' }]}>
+      <View style={styles.targetHeader}>
+        <Icon source="counter" size={16} color={color} />
+        <Text variant="labelLarge" style={{ flex: 1, fontWeight: '700', color: theme.colors.onSurface }}>
+          Target: {total} {unit}
+        </Text>
+        <Pressable
+          onPress={() => onChange({ sets: undefined, reps: undefined, restSeconds: undefined })}
+          hitSlop={8}
+        >
+          <Text variant="labelSmall" style={{ color: theme.colors.error, fontWeight: '700' }}>
+            Remove
+          </Text>
+        </Pressable>
+      </View>
+      <Stepper
+        label="Sets"
+        value={drill.sets ?? 0}
+        min={1}
+        max={10}
+        step={1}
+        onChange={(v) => onChange({ sets: v })}
+      />
+      <Stepper
+        label={unit === 'jumps' ? 'Jumps per set' : 'Reps per set'}
+        value={drill.reps ?? 0}
+        min={1}
+        max={100}
+        step={1}
+        onChange={(v) => onChange({ reps: v })}
+      />
+      <Stepper
+        label="Rest between sets"
+        value={drill.restSeconds ?? 0}
+        min={0}
+        max={300}
+        step={15}
+        suffix="s"
+        onChange={(v) => onChange({ restSeconds: v })}
+      />
+      <Text variant="labelSmall" style={{ color: theme.colors.onSurfaceVariant }}>
+        The watch counts the {unit} and compares them with this target. Workload (ACWR) still uses
+        the drill time.
+      </Text>
+    </View>
+  );
+}
+
+function Stepper({
+  label,
+  value,
+  min,
+  max,
+  step,
+  suffix,
+  onChange,
+}: {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  suffix?: string;
+  onChange: (v: number) => void;
+}) {
+  const theme = useTheme();
+  const clamp = (v: number) => Math.max(min, Math.min(max, v));
+  return (
+    <View style={styles.stepperRow}>
+      <Text variant="labelMedium" style={{ flex: 1, color: theme.colors.onSurfaceVariant, fontWeight: '600' }}>
+        {label}
+      </Text>
+      <IconButton
+        icon="minus"
+        size={16}
+        mode="contained-tonal"
+        onPress={() => onChange(clamp(value - step))}
+        disabled={value <= min}
+        style={styles.stepperButton}
+        accessibilityLabel={`Less ${label.toLowerCase()}`}
+      />
+      <TextInput
+        mode="outlined"
+        value={String(value)}
+        onChangeText={(val) => {
+          const num = parseInt(val.replace(/[^0-9]/g, ''), 10);
+          onChange(isNaN(num) ? min : clamp(num));
+        }}
+        keyboardType="numeric"
+        right={suffix ? <TextInput.Affix text={suffix} /> : undefined}
+        style={styles.stepperInput}
+        outlineStyle={styles.durationOutline}
+        dense
+        accessibilityLabel={label}
+      />
+      <IconButton
+        icon="plus"
+        size={16}
+        mode="contained-tonal"
+        onPress={() => onChange(clamp(value + step))}
+        disabled={value >= max}
+        style={styles.stepperButton}
+        accessibilityLabel={`More ${label.toLowerCase()}`}
+      />
     </View>
   );
 }
@@ -569,6 +736,34 @@ const styles = StyleSheet.create({
     fontSize: 12,
     lineHeight: 16,
     includeFontPadding: false,
+  },
+  addTargetButton: {
+    borderRadius: 10,
+    alignSelf: 'flex-start',
+    marginTop: 4,
+  },
+  targetBox: {
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: 10,
+    gap: 6,
+    marginTop: 4,
+  },
+  targetHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  stepperRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  stepperInput: {
+    width: 76,
+    backgroundColor: 'transparent',
+    height: 40,
+    textAlign: 'center',
   },
   emptyState: {
     borderRadius: 16,

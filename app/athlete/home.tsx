@@ -1,8 +1,13 @@
-import AcwrLegend, { AcwrPill } from '@/components/AcwrLegend';
-import DetailSheet, { DetailContent, DetailRow, TapHint } from '@/components/DetailSheet';
+import { formatDrillTarget } from '@/lib/drillTargets';
+import { AcwrPill } from '@/components/AcwrLegend';
+import { EmptyState, M3Card, Meta, SectionHeader, StatTile, StatusChip, TileGrid } from '@/components/ui/m3';
+import DetailSheet, { DetailContent, DetailRow } from '@/components/DetailSheet';
 import { getCategoryConfig } from '@/components/DrillsEditor';
 import PushStatusBanner from '@/components/PushStatusBanner';
 import ReadinessRing from '@/components/ReadinessRing';
+import FatigueCard from '@/components/FatigueCard';
+import { computeFatigue } from '@/lib/fatigue';
+import { checkAthleteAlerts } from '@/lib/trainingAlerts';
 import WatchReadinessModal, { WatchTrackingCard } from '@/components/WatchReadinessModal';
 import { getJerseyNumbersByAthlete } from '@/lib/coachService';
 import { DeviceLink, getActiveDeviceLink } from '@/lib/deviceLink';
@@ -19,7 +24,6 @@ import {
   hasAthleteAccepted,
   isSessionEnded,
   AthleteRecord,
-  athleteLabel,
   compareSessionsBySchedule,
   getLocalFinishedSessionIds,
 } from '@/lib/sessionService';
@@ -27,28 +31,11 @@ import { computeWorkload, getAcwrZone, getReadinessColor } from '@/lib/workload'
 import { useFocusEffect } from '@react-navigation/native';
 import { useRouter } from 'expo-router';
 import React, { useCallback, useMemo, useState } from 'react';
-import {
-  Alert,
-  Pressable,
-  RefreshControl,
-  ScrollView,
-  StyleSheet,
-  View,
-} from 'react-native';
-import {
-  ActivityIndicator,
-  Avatar,
-  Button,
-  Card,
-  Chip,
-  Divider,
-  Icon,
-  Surface,
-  Text,
-  TouchableRipple,
-  useTheme,
-} from 'react-native-paper';
+import { Alert, RefreshControl, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Avatar, Button, Icon, Surface, Text, TouchableRipple, useTheme } from 'react-native-paper';
+import GrowBar from '@/components/ui/GrowBar';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { RevealScrollView } from '@/components/ui/Reveal';
 
 // ─── Helpers ──────────────────────────────────────────────────
 
@@ -159,40 +146,6 @@ function computeHomeStats(
 
 // ─── Mini Bar Chart Component ────────────────────────────────
 
-// function MiniBarChart({ color }: { color: string }) {
-//   const barHeights = [14, 22, 10, 28, 18];
-//   return (
-//     <View style={miniBarStyles.container}>
-//       {barHeights.map((h, i) => (
-//         <View
-//           key={i}
-//           style={[
-//             miniBarStyles.bar,
-//             {
-//               height: h,
-//               backgroundColor: color,
-//               opacity: i === barHeights.length - 1 ? 1 : 0.45,
-//             },
-//           ]}
-//         />
-//       ))}
-//     </View>
-//   );
-// }
-
-// const miniBarStyles = StyleSheet.create({
-//   container: {
-//     flexDirection: 'row',
-//     alignItems: 'flex-end',
-//     gap: 3,
-//     height: 30,
-//   },
-//   bar: {
-//     width: 6,
-//     borderRadius: 3,
-//   },
-// });
-
 function MiniBarChart({
   values,
   highlightIndex,
@@ -206,15 +159,13 @@ function MiniBarChart({
   return (
     <View style={miniBarStyles.container}>
       {values.map((v, i) => (
-        <View
+        <GrowBar
           key={i}
+          length={v > 0 ? Math.max(6, (v / max) * 28) : 3}
+          delay={i * 30}
           style={[
             miniBarStyles.bar,
-            {
-              height: v > 0 ? Math.max(6, (v / max) * 28) : 3,
-              backgroundColor: color,
-              opacity: i === highlightIndex ? 1 : v > 0 ? 0.45 : 0.2,
-            },
+            { backgroundColor: color, opacity: i === highlightIndex ? 1 : v > 0 ? 0.45 : 0.2 },
           ]}
         />
       ))}
@@ -255,8 +206,6 @@ export default function AthleteHomeScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [accepting, setAccepting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
-  const [showRegime, setShowRegime] = useState(true);
-  const [showAttendees, setShowAttendees] = useState(false);
   // The card whose details are open
   const [detail, setDetail] = useState<DetailContent | null>(null);
 
@@ -291,6 +240,13 @@ export default function AthleteHomeScreen() {
         .sort(compareSessionsBySchedule);
       setUpcomingSession(upcoming[0] ?? null);
       setHistory(historyRes.data);
+      // Notification Module: high load / recovery / weekly goal alerts (each shown once)
+      if (athlete?.id != null) {
+        checkAthleteAlerts({
+          athleteId: athlete.id,
+          history: historyRes.data.map((r) => ({ ...r, load: r.playerLoadAU })),
+        }).catch(() => undefined);
+      }
       // "Your session is starting" reminders, even with the app closed
       syncSessionReminders(sessions, athlete?.id, finishedIds).catch(() => undefined);
     } catch (err) {
@@ -332,17 +288,7 @@ export default function AthleteHomeScreen() {
           setDeviceLink(link);
         }
 
-        Alert.alert(
-          'Session Accepted! ✓',
-          `You have accepted this session. Your confirmation is registered with Coach under ${athleteLabel(athleteRecord)}.\n\nNext: Ensure your Wear OS watch is ready to track training movements.`,
-          [
-            {
-              text: 'Check Watch Readiness',
-              onPress: () => setShowWatchModal(true),
-            },
-          ]
-        );
-
+        // Next step: make sure the watch is ready to record the session
         setShowWatchModal(true);
       }
     } catch (err: any) {
@@ -356,10 +302,10 @@ export default function AthleteHomeScreen() {
     if (!upcomingSession || !athleteRecord) return;
 
     Alert.alert(
-      'Withdraw Acceptance',
-      'Are you sure you want to withdraw your acceptance for this session?',
+      'Withdraw from session?',
+      'Your coach will see that you are no longer coming.',
       [
-        { text: 'Keep Acceptance', style: 'cancel' },
+        { text: 'Stay in', style: 'cancel' },
         {
           text: 'Withdraw',
           style: 'destructive',
@@ -388,6 +334,11 @@ export default function AthleteHomeScreen() {
     );
     return computeHomeStats(history, sessions, athleteRecord?.id);
   }, [history, allSessions, upcomingSession, athleteRecord?.id]);
+
+  const fatigue = useMemo(
+    () => computeFatigue(history.map((r) => ({ ...r, load: r.playerLoadAU }))),
+    [history]
+  );
 
   if (loading) {
     return (
@@ -479,6 +430,9 @@ export default function AthleteHomeScreen() {
             { label: 'Steps', value: r.steps.toLocaleString(), icon: 'shoe-print' },
             { label: 'Distance', value: r.meters >= 1000 ? `${(r.meters / 1000).toFixed(2)} km` : `${Math.round(r.meters)} m`, icon: 'map-marker-distance' },
             { label: 'Jumps', value: String(r.jumps), icon: 'arrow-up-bold-outline' },
+            ...(r.sprints != null ? [{ label: 'Sprints', value: String(r.sprints), icon: 'run-fast' }] : []),
+            ...(r.accelerations != null ? [{ label: 'Accelerations', value: String(r.accelerations), icon: 'speedometer' }] : []),
+            ...(r.maxSpeedKmh ? [{ label: 'Top speed', value: `${r.maxSpeedKmh.toFixed(1)} km/h`, icon: 'speedometer-medium' }] : []),
             { label: 'Calories', value: r.caloriesBurned ? `${Math.round(r.caloriesBurned)} kcal` : '—', icon: 'fire' },
             ...(r.watchName ? [{ label: 'Watch', value: r.watchName, icon: 'watch' }] : []),
           ],
@@ -584,7 +538,7 @@ export default function AthleteHomeScreen() {
         rows: sess.drills.map((d, i) => ({
           label: `${i + 1}. ${d.name}`,
           sub: getCategoryConfig(d.category).label,
-          value: `${d.durationMinutes} min`,
+          value: `${d.durationMinutes} min${formatDrillTarget(d) ? ` · ${formatDrillTarget(d, true)}` : ''}`,
         })),
         empty: 'No drills added yet.',
       },
@@ -604,12 +558,19 @@ export default function AthleteHomeScreen() {
   const initials = getInitials(athleteName);
   const isAccepted = hasAthleteAccepted(upcomingSession, athleteRecord?.id);
   const attendees = upcomingSession?.acceptedAthletes || [];
+  const hasReadiness = stats.acwr !== null;
+  const readinessColor = getReadinessColor(stats.readiness.label);
+  const readinessHint = !hasReadiness
+    ? 'Finish a few sessions to see how ready you are.'
+    : stats.readiness.label === 'Good'
+      ? 'Your training load is in a healthy range.'
+      : stats.readiness.label === 'Moderate'
+        ? 'Your load changed quickly. Recover well.'
+        : 'Your load is high. Consider a lighter day.';
 
   return (
-    <SafeAreaView
-      style={[styles.safeArea, { backgroundColor: theme.colors.background }]}
-    >
-      <ScrollView
+    <SafeAreaView edges={['top']} style={[styles.safeArea, { backgroundColor: theme.colors.background }]}>
+      <RevealScrollView
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
         refreshControl={
@@ -617,401 +578,106 @@ export default function AthleteHomeScreen() {
             refreshing={refreshing}
             onRefresh={() => loadData(true)}
             tintColor={theme.colors.primary}
+            colors={[theme.colors.primary]}
           />
         }
       >
         {/* ─── Header ─── */}
         <View style={styles.header}>
-          <View style={styles.headerLeft}>
-            <View>
-              <Text
-                variant="bodyMedium"
-                style={{ color: theme.colors.primary, fontWeight: '500' }}
-              >
-                {getGreeting()}
-              </Text>
-              <Text
-                variant="headlineSmall"
-                style={[styles.athleteName, { color: theme.colors.onBackground }]}
-              >
-                {athleteName} 👋
-              </Text>
-              {athleteRecord && (
-                <Text
-                  variant="labelSmall"
-                  style={{ color: theme.colors.onSurfaceVariant, fontWeight: '600' }}
-                >
-                  {athleteLabel(athleteRecord)}
-                </Text>
-              )}
-            </View>
+          <View style={{ flex: 1 }}>
+            <Text variant="bodyLarge" style={{ color: theme.colors.onSurfaceVariant }}>
+              {getGreeting().replace(',', '')}
+            </Text>
+            <Text variant="headlineMedium" numberOfLines={1} style={[styles.athleteName, { color: theme.colors.onSurface }]}>
+              {athleteName.split(' ')[0]}
+            </Text>
           </View>
           <TouchableRipple
             onPress={() => router.push('/athlete/profile' as any)}
             borderless
             style={{ borderRadius: 24 }}
-            accessibilityLabel="Go to profile"
+            accessibilityLabel="Open profile"
           >
             {homePhotoUrl ? (
-              <Avatar.Image
-                size={44}
-                source={{ uri: homePhotoUrl }}
-              />
+              <Avatar.Image size={48} source={{ uri: homePhotoUrl }} />
             ) : (
               <Avatar.Text
-                size={44}
+                size={48}
                 label={initials}
-                style={{ backgroundColor: theme.colors.primary }}
-                color={theme.colors.onPrimary}
-                labelStyle={{ fontWeight: '700', fontSize: 16 }}
+                style={{ backgroundColor: theme.colors.primaryContainer }}
+                color={theme.colors.onPrimaryContainer}
+                labelStyle={{ fontWeight: '600', fontSize: 18 }}
               />
             )}
           </TouchableRipple>
         </View>
 
-        {/* ─── Session notifications off on this phone ─── */}
         <PushStatusBanner />
 
-        {/* ─── Today's Readiness Card ─── */}
-        <Card
-          onPress={() => setDetail(readinessDetail())}
-          mode="elevated"
-          style={[
-            styles.readinessCard,
-            { backgroundColor: theme.colors.elevation.level1 },
-          ]}
-        >
-          <Card.Content style={styles.readinessContent}>
-            <Text
-              variant="labelLarge"
-              style={[
-                styles.readinessTitle,
-                { color: theme.colors.onSurfaceVariant },
-              ]}
-            >
-              TODAY&apos;S READINESS
-            </Text>
-
-            <View style={styles.readinessRingWrapper}>
-              <ReadinessRing
-                value={stats.readiness.value}
-                size={150}
-                strokeWidth={14}
-                label={stats.readiness.label}
-                sublabel={stats.readiness.sublabel}
-                color={getReadinessColor(stats.readiness.label)}
-              />
-            </View>
-
-            <AcwrPill acwr={stats.acwr} style={{ alignSelf: 'center', marginTop: 12 }} />
-            <AcwrLegend />
-
-            <Text
-              variant="bodySmall"
-              style={[
-                styles.readinessDisclaimer,
-                { color: theme.colors.outline },
-              ]}
-            >
-              Coaching estimate — not a medical result
-            </Text>
-            <View style={{ alignSelf: 'center' }}>
-              <TapHint label="What this means" />
-            </View>
-          </Card.Content>
-        </Card>
-
-        {/* ─── Stats Grid (2×2) ─── */}
-        <View style={styles.statsGrid}>
-          {/* Last Session */}
-          <Pressable
-            onPress={() => setDetail(lastSessionDetail())}
-            style={({ pressed }) => [styles.statCell, pressed && { opacity: 0.7 }]}
-            accessibilityRole="button"
-          >
-          <Surface
-            style={[
-              styles.statCard,
-              { backgroundColor: theme.colors.elevation.level2 },
-            ]}
-            elevation={0}
-          >
-            <Text
-              variant="labelMedium"
-              style={[styles.statLabel, { color: theme.colors.onSurfaceVariant }]}
-            >
-              LAST SESSION
-            </Text>
-            <View style={styles.statValueRow}>
-              <Text
-                variant="headlineMedium"
-                style={[styles.statValue, { color: theme.colors.onSurface }]}
-              >
-                {stats.lastLoad !== null ? stats.lastLoad : '--'}
-              </Text>
-              <Text
-                variant="bodySmall"
-                style={[styles.statUnit, { color: theme.colors.onSurfaceVariant }]}
-              >
-                AU
-              </Text>
-            </View>
-            <TapHint />
-          </Surface>
-          </Pressable>
-
-          {/* This Week */}
-          <Pressable
-            onPress={() => setDetail(weekDetail())}
-            style={({ pressed }) => [styles.statCell, pressed && { opacity: 0.7 }]}
-            accessibilityRole="button"
-          >
-          <Surface
-            style={[
-              styles.statCard,
-              { backgroundColor: theme.colors.elevation.level2 },
-            ]}
-            elevation={0}
-          >
-            <Text
-              variant="labelMedium"
-              style={[styles.statLabel, { color: theme.colors.onSurfaceVariant }]}
-            >
-              THIS WEEK
-            </Text>
-            <View style={styles.statValueRow}>
-              <View style={{ flex: 1 }}>
-                <View style={{ flexDirection: 'row', alignItems: 'baseline' }}>
-                  <Text
-                    variant="headlineMedium"
-                    style={[styles.statValue, { color: theme.colors.onSurface }]}
-                  >
-                    {stats.weekSessions}
-                  </Text>
-                  <Text
-                    variant="bodySmall"
-                    style={[
-                      styles.statUnit,
-                      { color: theme.colors.onSurfaceVariant },
-                    ]}
-                  >
-                    {stats.weekSessions === 1 ? 'session' : 'sessions'}
-                  </Text>
-                </View>
-              </View>
-              <MiniBarChart
-                values={stats.weekDailyLoad}
-                highlightIndex={stats.todayIndex}
-                color={theme.colors.primary}
-              />
-            </View>
-            <TapHint />
-          </Surface>
-          </Pressable>
-
-          {/* Attendance */}
-          <Pressable
-            onPress={() => setDetail(attendanceDetail())}
-            style={({ pressed }) => [styles.statCell, pressed && { opacity: 0.7 }]}
-            accessibilityRole="button"
-          >
-          <Surface
-            style={[
-              styles.statCard,
-              { backgroundColor: theme.colors.elevation.level2 },
-            ]}
-            elevation={0}
-          >
-            <Text
-              variant="labelMedium"
-              style={[styles.statLabel, { color: theme.colors.onSurfaceVariant }]}
-            >
-              ATTENDANCE
-            </Text>
-            <View style={styles.statValueRow}>
-              <Text
-                variant="headlineMedium"
-                style={[styles.statValue, { color: theme.colors.onSurface }]}
-              >
-                {stats.attendancePct !== null ? stats.attendancePct : '--'}
-              </Text>
-              <Text
-                variant="bodySmall"
-                style={[styles.statUnit, { color: theme.colors.onSurfaceVariant }]}
-              >
-                %
-              </Text>
-            </View>
-            <TapHint />
-          </Surface>
-          </Pressable>
-
-          {/* Jumps (WK) */}
-          <Pressable
-            onPress={() => setDetail(jumpsDetail())}
-            style={({ pressed }) => [styles.statCell, pressed && { opacity: 0.7 }]}
-            accessibilityRole="button"
-          >
-          <Surface
-            style={[
-              styles.statCard,
-              { backgroundColor: theme.colors.elevation.level2 },
-            ]}
-            elevation={0}
-          >
-            <Text
-              variant="labelMedium"
-              style={[styles.statLabel, { color: theme.colors.onSurfaceVariant }]}
-            >
-              JUMPS (WK)
-            </Text>
-            <Text
-              variant="headlineMedium"
-              style={[styles.statValue, { color: theme.colors.onSurface }]}
-            >
-              {stats.weekJumps}
-            </Text>
-            <TapHint />
-          </Surface>
-          </Pressable>
-        </View>
-
-        {/* ─── Next Upcoming Session Card (from Database) ─── */}
+        {/* ─── Next session: the main thing to act on ─── */}
         {!upcomingSession ? (
-          <Card
-            mode="elevated"
-            style={[
-              styles.nextSessionCard,
-              { backgroundColor: theme.colors.elevation.level1 },
-            ]}
-          >
-            <Card.Content style={styles.noSessionContent}>
-              <Icon
-                source="calendar-blank-outline"
-                size={42}
-                color={theme.colors.outlineVariant}
-              />
-              <Text
-                variant="titleMedium"
-                style={{ color: theme.colors.onSurface, fontWeight: '700' }}
-              >
-                No Upcoming Sessions
-              </Text>
-              <Text
-                variant="bodySmall"
-                style={{ color: theme.colors.onSurfaceVariant, textAlign: 'center' }}
-              >
-                Your coach has not scheduled any upcoming sessions yet.
-              </Text>
-            </Card.Content>
-          </Card>
+          <M3Card variant="outlined">
+            <EmptyState
+              icon="calendar-blank-outline"
+              title="No sessions yet"
+              body="When your coach schedules training, it shows up here."
+              action={{ label: 'See past sessions', icon: 'history', onPress: () => router.push('/athlete/history' as any) }}
+              style={{ paddingVertical: 8 }}
+            />
+          </M3Card>
         ) : (
-          <Card
-            mode="elevated"
-            style={[
-              styles.nextSessionCard,
-              { backgroundColor: theme.colors.elevation.level1 },
-            ]}
-          >
-            <Card.Content style={{ gap: 12 }}>
-              {/* Top Header Row */}
-              <View style={styles.nextSessionHeaderRow}>
-                <Text
-                  variant="titleMedium"
-                  style={[styles.nextSessionTitle, { color: theme.colors.onSurface }]}
-                >
-                  Upcoming Session
+          <Surface elevation={0} style={[styles.sessionCard, { backgroundColor: theme.colors.primaryContainer }]}>
+            <TouchableRipple
+              onPress={() => setDetail(upcomingDetail(upcomingSession))}
+              style={styles.sessionTop}
+              accessibilityLabel={`Next session: ${upcomingSession.title}. Open details`}
+            >
+              <View style={{ gap: 10 }}>
+                <View style={styles.rowBetween}>
+                  <Text variant="labelLarge" style={{ color: theme.colors.onPrimaryContainer }}>
+                    Next session
+                  </Text>
+                  <Icon source="chevron-right" size={20} color={theme.colors.onPrimaryContainer} />
+                </View>
+                <Text variant="titleLarge" style={{ color: theme.colors.onPrimaryContainer, fontWeight: '700' }} numberOfLines={2}>
+                  {upcomingSession.title}
                 </Text>
-                {upcomingSession.drills && upcomingSession.drills.length > 0 && (
-                  <Chip
-                    compact
-                    icon="clock-outline"
-                    style={{ backgroundColor: theme.colors.primaryContainer }}
-                    textStyle={{
-                      color: theme.colors.primary,
-                      fontWeight: '700',
-                      fontSize: 11,
-                    }}
-                  >
-                    {upcomingSession.drills.length} drills · {upcomingSession.totalDurationMinutes}m
-                  </Chip>
-                )}
-              </View>
-
-              {/* Session Details (tap for everything about it) */}
-              <Pressable
-                onPress={() => setDetail(upcomingDetail(upcomingSession))}
-                style={({ pressed }) => [styles.nextSessionRow, pressed && { opacity: 0.7 }]}
-                accessibilityRole="button"
-              >
-                <View
-                  style={[
-                    styles.nextSessionIcon,
-                    { backgroundColor: theme.colors.primaryContainer },
-                  ]}
-                >
-                  <Icon
-                    source={
-                      upcomingSession.locationType === 'at_home'
-                        ? 'home'
-                        : 'map-marker'
-                    }
-                    size={24}
-                    color={theme.colors.primary}
+                <View style={{ gap: 6 }}>
+                  <Meta
+                    icon="calendar-clock"
+                    text={`${upcomingSession.date} · ${upcomingSession.startTime}–${upcomingSession.endTime}`}
+                    color={theme.colors.onPrimaryContainer}
+                  />
+                  <Meta
+                    icon={upcomingSession.locationType === 'at_home' ? 'home-outline' : 'map-marker-outline'}
+                    text={upcomingSession.locationType === 'at_home' ? 'At home' : upcomingSession.venueName || 'Venue'}
+                    color={theme.colors.onPrimaryContainer}
+                  />
+                  <Meta
+                    icon="clipboard-list-outline"
+                    text={`${upcomingSession.drills.length} drills · ${upcomingSession.totalDurationMinutes} min · ${attendees.length} going`}
+                    color={theme.colors.onPrimaryContainer}
                   />
                 </View>
-                <View style={styles.nextSessionInfo}>
-                  <Text
-                    variant="bodyLarge"
-                    style={{ color: theme.colors.onSurface, fontWeight: '700' }}
-                  >
-                    {upcomingSession.title}
-                  </Text>
-                  <Text
-                    variant="bodySmall"
-                    style={{ color: theme.colors.onSurfaceVariant }}
-                  >
-                    {upcomingSession.date} · {upcomingSession.startTime}–{upcomingSession.endTime}
-                  </Text>
-                  <Text
-                    variant="bodySmall"
-                    style={{ color: theme.colors.primary, fontWeight: '600', marginTop: 2 }}
-                  >
-                    {upcomingSession.locationType === 'at_home'
-                      ? '🏠 At Home'
-                      : `📍 ${upcomingSession.venueName || 'Ormoc Venue'}`}
-                  </Text>
-                  <TapHint label="Session details" />
-                </View>
-              </Pressable>
+              </View>
+            </TouchableRipple>
 
-              {/* Acceptance Status / Action Button */}
+            <View style={styles.sessionActions}>
               {isAccepted ? (
                 <>
-                  <View style={styles.acceptedBanner}>
-                    <Icon source="check-circle" size={20} color="#2E7D32" />
-                    <View style={{ flex: 1 }}>
-                      <Text style={{ color: '#1B5E3B', fontWeight: '700', fontSize: 13 }}>
-                        You accepted this session
-                      </Text>
-                      <Text style={{ color: '#2E7D32', fontSize: 11 }}>
-                        Registered under {athleteLabel(athleteRecord)}
-                      </Text>
-                    </View>
+                  <View style={styles.rowBetween}>
+                    <StatusChip icon="check-circle" label="You’re in" tone="good" />
                     <Button
-                      mode="text"
                       compact
-                      textColor="#C62828"
+                      mode="text"
+                      textColor={theme.colors.error}
                       onPress={handleCancelAcceptance}
                       loading={cancelling}
                       disabled={cancelling}
-                      labelStyle={{ fontSize: 11, fontWeight: '700' }}
                     >
                       Withdraw
                     </Button>
                   </View>
-
-                  {/* Smartwatch Movement Tracking Card */}
                   <WatchTrackingCard
                     deviceLink={deviceLink}
                     schedule={upcomingSession}
@@ -1026,167 +692,96 @@ export default function AthleteHomeScreen() {
                   onPress={handleAcceptSession}
                   loading={accepting}
                   disabled={accepting}
-                  style={styles.acceptButton}
-                  contentStyle={{ paddingVertical: 4 }}
-                  labelStyle={{ fontWeight: '700', fontSize: 14 }}
+                  contentStyle={{ height: 48 }}
                 >
-                  {athleteRecord?.id
-                    ? `Accept session (${athleteLabel(athleteRecord)})`
-                    : 'Accept session'}
+                  Accept session
                 </Button>
               )}
-
-              {/* Accepted Athletes Roster Counter */}
-              <View style={styles.attendeesCounterRow}>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                  <Icon source="account-check-outline" size={16} color={theme.colors.primary} />
-                  <Text
-                    variant="labelMedium"
-                    style={{ color: theme.colors.onSurface, fontWeight: '600' }}
-                  >
-                    {attendees.length} {attendees.length === 1 ? 'Athlete' : 'Athletes'} Accepted
-                  </Text>
-                </View>
-                {attendees.length > 0 && (
-                  <Button
-                    mode="text"
-                    compact
-                    onPress={() => setShowAttendees(!showAttendees)}
-                    labelStyle={{ fontSize: 12, marginHorizontal: 0 }}
-                  >
-                    {showAttendees ? 'Hide Roster' : 'View Roster'}
-                  </Button>
-                )}
-              </View>
-
-              {/* Accepted Athletes List with Athlete ID */}
-              {showAttendees && attendees.length > 0 && (
-                <View style={styles.attendeesListContainer}>
-                  {attendees.map((att, i) => (
-                    <View
-                      key={`${att.athleteId}-${i}`}
-                      style={[
-                        styles.attendeePill,
-                        { backgroundColor: theme.colors.elevation.level2 },
-                      ]}
-                    >
-                      <View style={styles.athleteIdBadge}>
-                        <Text style={styles.athleteIdText}>
-                          {jerseyById.get(att.athleteId) ? `#${jerseyById.get(att.athleteId)}` : `ID #${att.athleteId}`}
-                        </Text>
-                      </View>
-                      <Text
-                        variant="bodySmall"
-                        style={{ color: theme.colors.onSurface, fontWeight: '600', flex: 1 }}
-                        numberOfLines={1}
-                      >
-                        {att.athleteName}
-                      </Text>
-                      <Icon source="check-circle" size={14} color="#2E7D32" />
-                    </View>
-                  ))}
-                </View>
-              )}
-
-              {/* Training Regime Breakdown (Real Drills from Coach) */}
-              {upcomingSession.drills && upcomingSession.drills.length > 0 && (
-                <>
-                  <Divider style={{ marginVertical: 2 }} />
-
-                  <Pressable
-                    onPress={() => setShowRegime(!showRegime)}
-                    style={styles.regimeToggleRow}
-                  >
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                      <Icon source="clipboard-list-outline" size={18} color={theme.colors.primary} />
-                      <Text
-                        variant="labelMedium"
-                        style={{ color: theme.colors.primary, fontWeight: '700' }}
-                      >
-                        Training Regime ({upcomingSession.drills.length} drills)
-                      </Text>
-                    </View>
-                    <Icon
-                      source={showRegime ? 'chevron-up' : 'chevron-down'}
-                      size={20}
-                      color={theme.colors.primary}
-                    />
-                  </Pressable>
-
-                  {showRegime && (
-                    <View style={styles.regimeList}>
-                      {upcomingSession.drills.map((d, i) => {
-                        const cat = getCategoryConfig(d.category);
-                        return (
-                          <View
-                            key={d.id || i}
-                            style={[
-                              styles.regimeItem,
-                              { backgroundColor: theme.colors.elevation.level2 },
-                            ]}
-                          >
-                            <View style={styles.regimeItemLeft}>
-                              <View style={styles.regimeIndexBadge}>
-                                <Text style={styles.regimeIndexText}>#{i + 1}</Text>
-                              </View>
-                              <View style={{ flex: 1 }}>
-                                <Text
-                                  variant="bodyMedium"
-                                  style={{ color: theme.colors.onSurface, fontWeight: '600' }}
-                                  numberOfLines={1}
-                                >
-                                  {d.name}
-                                </Text>
-                                <View style={{ flexDirection: 'row', marginTop: 2 }}>
-                                  <View
-                                    style={[
-                                      styles.regimeCategoryTag,
-                                      { backgroundColor: cat.bgColor },
-                                    ]}
-                                  >
-                                    <Text
-                                      style={{
-                                        color: cat.color,
-                                        fontSize: 9,
-                                        fontWeight: '700',
-                                      }}
-                                    >
-                                      {cat.label}
-                                    </Text>
-                                  </View>
-                                </View>
-                              </View>
-                            </View>
-
-                            <View
-                              style={[
-                                styles.regimeDurationBadge,
-                                { backgroundColor: theme.colors.surface },
-                              ]}
-                            >
-                              <Icon source="clock-outline" size={12} color={theme.colors.primary} />
-                              <Text
-                                variant="labelSmall"
-                                style={{
-                                  color: theme.colors.primary,
-                                  fontWeight: '700',
-                                  fontSize: 11,
-                                }}
-                              >
-                                {d.durationMinutes}m
-                              </Text>
-                            </View>
-                          </View>
-                        );
-                      })}
-                    </View>
-                  )}
-                </>
-              )}
-            </Card.Content>
-          </Card>
+            </View>
+          </Surface>
         )}
-      </ScrollView>
+
+        {/* ─── How you're doing ─── */}
+        <SectionHeader title="How you’re doing" />
+        <M3Card onPress={() => setDetail(readinessDetail())} accessibilityLabel="Readiness details">
+          <View style={styles.readinessRow}>
+            <ReadinessRing
+              value={stats.readiness.value}
+              size={88}
+              strokeWidth={9}
+              label={hasReadiness ? `${stats.readiness.value}%` : '—'}
+              color={readinessColor}
+            />
+            <View style={{ flex: 1, gap: 4 }}>
+              <Text variant="titleMedium" style={{ color: theme.colors.onSurface, fontWeight: '600' }}>
+                Readiness
+                {hasReadiness ? (
+                  <Text style={{ color: readinessColor, fontWeight: '700' }}> · {stats.readiness.label}</Text>
+                ) : null}
+              </Text>
+              <Text variant="bodyMedium" style={{ color: theme.colors.onSurfaceVariant }}>
+                {readinessHint}
+              </Text>
+              <AcwrPill acwr={stats.acwr} compact style={{ alignSelf: 'flex-start', marginTop: 4 }} />
+            </View>
+            <Icon source="chevron-right" size={20} color={theme.colors.onSurfaceVariant} />
+          </View>
+        </M3Card>
+
+        <FatigueCard
+          fatigue={fatigue}
+          onPress={() =>
+            setDetail({
+              title: 'Fatigue estimate',
+              icon: 'battery-heart-variant',
+              value: fatigue.score != null ? `${fatigue.score}` : '—',
+              valueColor: fatigue.color,
+              caption: `${fatigue.label} · ${fatigue.recommendation}`,
+              sections: [
+                {
+                  title: 'Indicators',
+                  rows: fatigue.factors.map((f) => ({ label: f.label, sub: f.detail, value: `${f.points}/${f.max}` })),
+                  empty: 'Not enough data yet.',
+                  text: 'Combines training load (ACWR), changes in your movement intensity and accelerations, heart-rate trends and rest days, compared with your own usual level. Decision-support estimate — not a medical diagnosis.',
+                },
+              ],
+            })
+          }
+        />
+
+        {/* ─── This week ─── */}
+        <SectionHeader title="This week" action={{ label: 'History', onPress: () => router.push('/athlete/history' as any) }} />
+        <TileGrid>
+          <StatTile
+            icon="calendar-week"
+            label={stats.weekSessions === 1 ? 'Session' : 'Sessions'}
+            value={stats.weekSessions}
+            onPress={() => setDetail(weekDetail())}
+          >
+            <MiniBarChart values={stats.weekDailyLoad} highlightIndex={stats.todayIndex} color={theme.colors.primary} />
+          </StatTile>
+          <StatTile
+            icon="lightning-bolt-outline"
+            label="Last session load"
+            value={stats.lastLoad !== null ? stats.lastLoad : '—'}
+            unit={stats.lastLoad !== null ? 'AU' : undefined}
+            onPress={() => setDetail(lastSessionDetail())}
+          />
+          <StatTile
+            icon="account-check-outline"
+            label="Attendance (30 days)"
+            value={stats.attendancePct !== null ? stats.attendancePct : '—'}
+            unit={stats.attendancePct !== null ? '%' : undefined}
+            onPress={() => setDetail(attendanceDetail())}
+          />
+          <StatTile
+            icon="arrow-up-bold-outline"
+            label="Jumps"
+            value={stats.weekJumps}
+            onPress={() => setDetail(jumpsDetail())}
+          />
+        </TileGrid>
+      </RevealScrollView>
 
       <DetailSheet content={detail} onClose={() => setDetail(null)} />
 
@@ -1219,208 +814,40 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   scrollContent: {
-    padding: 20,
+    padding: 16,
     paddingBottom: 32,
-    gap: 16,
+    gap: 12,
   },
-
-  // Header
   header: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    paddingVertical: 8,
-  },
-  headerLeft: {
-    flex: 1,
-  },
-  athleteName: {
-    fontWeight: '700',
-    marginTop: 2,
-  },
-
-  // Readiness Card
-  readinessCard: {
-    borderRadius: 20,
-  },
-  readinessContent: {
-    alignItems: 'center',
-    paddingVertical: 20,
-    gap: 12,
-  },
-  readinessTitle: {
-    fontWeight: '700',
-    letterSpacing: 1.2,
-    textTransform: 'uppercase',
-  },
-  readinessRingWrapper: {
-    marginVertical: 8,
-  },
-  readinessDisclaimer: {
-    fontStyle: 'italic',
-  },
-
-  // Stats Grid
-  statsGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 12,
-  },
-  statCell: {
-    width: '47%',
-    flexGrow: 1,
-  },
-  statCard: {
-    flexGrow: 1,
-    borderRadius: 16,
-    padding: 16,
-    gap: 8,
-  },
-  statLabel: {
-    fontWeight: '600',
-    letterSpacing: 0.8,
-    textTransform: 'uppercase',
-    fontSize: 11,
-  },
-  statValue: {
-    fontWeight: '700',
-  },
-  statValueRow: {
-    flexDirection: 'row',
-    alignItems: 'baseline',
-    gap: 4,
-  },
-  statUnit: {
-    fontWeight: '500',
-    marginBottom: 2,
-  },
-
-  // Next Session
-  nextSessionCard: {
-    borderRadius: 20,
-  },
-  noSessionContent: {
-    alignItems: 'center',
-    paddingVertical: 24,
-    gap: 8,
-  },
-  nextSessionHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  nextSessionTitle: {
-    fontWeight: '700',
-  },
-  nextSessionRow: {
-    flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
-  },
-  nextSessionIcon: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  nextSessionInfo: {
-    flex: 1,
-    gap: 2,
-  },
-
-  // Acceptance button / banner
-  acceptButton: {
-    borderRadius: 14,
-    marginTop: 4,
-  },
-  acceptedBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#E8F5E9',
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderRadius: 12,
-    gap: 10,
-  },
-
-  // Attendees
-  attendeesCounterRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  attendeesListContainer: {
-    gap: 6,
-    marginTop: 2,
-  },
-  attendeePill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 10,
-    gap: 8,
-  },
-  athleteIdBadge: {
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 6,
-    backgroundColor: 'rgba(0,0,0,0.06)',
-  },
-  athleteIdText: {
-    fontSize: 11,
-    fontWeight: '700',
-  },
-
-  // Regime
-  regimeToggleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
     paddingVertical: 4,
   },
-  regimeList: {
-    gap: 8,
+  athleteName: {
+    fontWeight: '600',
   },
-  regimeItem: {
+  rowBetween: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderRadius: 12,
   },
-  regimeItemLeft: {
+  sessionCard: {
+    borderRadius: 28,
+    overflow: 'hidden',
+  },
+  sessionTop: {
+    padding: 20,
+    paddingBottom: 12,
+  },
+  sessionActions: {
+    paddingHorizontal: 20,
+    paddingBottom: 20,
+    gap: 12,
+  },
+  readinessRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
-    flex: 1,
-  },
-  regimeIndexBadge: {
-    width: 24,
-    height: 24,
-    borderRadius: 6,
-    backgroundColor: 'rgba(0,0,0,0.06)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  regimeIndexText: {
-    fontSize: 10,
-    fontWeight: '700',
-  },
-  regimeCategoryTag: {
-    paddingHorizontal: 6,
-    paddingVertical: 1.5,
-    borderRadius: 4,
-  },
-  regimeDurationBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 3,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 8,
-    marginLeft: 8,
+    gap: 16,
   },
 });

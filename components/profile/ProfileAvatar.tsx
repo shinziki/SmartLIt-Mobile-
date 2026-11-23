@@ -20,6 +20,7 @@ export default function ProfileAvatar({
   onChange,
   size = 72,
   athlete,
+  onNeedSignIn,
 }: {
   userId: string | null;
   initials: string;
@@ -28,6 +29,8 @@ export default function ProfileAvatar({
   size?: number;
   /** Set for athletes: face-check rules apply */
   athlete?: { id: number | null; name: string };
+  /** Called when there's no Supabase login yet, so the photo can't be saved */
+  onNeedSignIn?: () => void;
 }) {
   const theme = useTheme();
   const [busy, setBusy] = useState(false);
@@ -78,6 +81,15 @@ export default function ProfileAvatar({
 
   const openMenu = async () => {
     if (busy) return;
+    if (!userId) {
+      if (onNeedSignIn) {
+        Alert.alert('Sign in again', 'Sign in once more to change your profile picture.', [
+          { text: 'Not now', style: 'cancel' },
+          { text: 'Sign in', onPress: onNeedSignIn },
+        ]);
+      }
+      return;
+    }
     if (athlete && userId && photoUrl) {
       let status = { locked: false, pendingRequest: false };
       try {

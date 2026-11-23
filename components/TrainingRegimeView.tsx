@@ -1,3 +1,4 @@
+import { formatDrillTarget } from '@/lib/drillTargets';
 import React from 'react';
 import { StyleSheet, View } from 'react-native';
 import { Chip, Icon, Surface, Text, useTheme } from 'react-native-paper';
@@ -143,6 +144,7 @@ export default function TrainingRegimeView({
                       }}
                     >
                       {drill.durationMinutes}m
+                      {formatDrillTarget(drill) ? ` · ${formatDrillTarget(drill)}` : ''}
                     </Text>
                   </View>
                 </View>

@@ -96,7 +96,7 @@ BEGIN
                                         'sessionId', NEW.session_id, 'athleteId', NEW.athlete_id)
            ))
     FROM (
-      SELECT token, (row_number() OVER (ORDER BY token) - 1) / 100 AS chunk
+      SELECT token, row_number() OVER (ORDER BY token) AS chunk  -- one phone per request: Expo rejects a request mixing tokens of different Expo projects
       FROM public.tbl_push_tokens
       WHERE coach_id IS NOT NULL AND (sess.coach_id IS NULL OR coach_id = sess.coach_id)
     ) t

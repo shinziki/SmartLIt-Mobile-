@@ -1,10 +1,12 @@
 import { getAthleteRealNames, realNameOr } from './athleteNames';
 import { supabase } from './supabase';
 import { computeWorkload } from './workload';
+import { FatigueResult, computeFatigue, hrRecoveryOf } from './fatigue';
 
 // ─── Types ────────────────────────────────────────────────────
 
-export type Readiness = 'ready' | 'moderate' | 'watch' | 'nodata';
+/** baseline = has sessions but not 28 days of history yet, so no ACWR (same as the web) */
+export type Readiness = 'ready' | 'moderate' | 'watch' | 'baseline' | 'nodata';
 
 export interface AthleteSummary {
   id: number;
@@ -26,6 +28,10 @@ export interface AthleteSummary {
   acwr: number | null;
   readiness: Readiness;
   sessionsLast7: number;
+  /** Combined fatigue estimate (lib/fatigue.ts) */
+  fatigue: FatigueResult;
+  team: string | null;
+  position: string | null;
 }
 
 export interface TeamOverview {
@@ -38,6 +44,8 @@ export interface TeamOverview {
   teamAcwr: number | null;
   readinessCounts: Record<Readiness, number>;
   flagged: AthleteSummary[];
+  /** Athletes whose fatigue estimate is high (recovery may be needed) */
+  recoveryNeeded: AthleteSummary[];
 }
 
 // ─── Helpers ──────────────────────────────────────────────────
@@ -53,7 +61,7 @@ function initialsOf(first: string, last: string, fallback: string): string {
 
 export function classifyAcwr(acwr: number | null, hasData: boolean): Readiness {
   if (!hasData) return 'nodata';
-  if (acwr === null) return 'ready';
+  if (acwr === null) return 'baseline';
   if (acwr > 1.5) return 'watch';
   if (acwr > 1.3 || acwr < 0.8) return 'moderate';
   return 'ready';
@@ -82,6 +90,9 @@ function isMissingJerseyColumn(error: { code?: string; message?: string } | null
  * column doesn't exist, so the roster still loads (without numbers) instead of failing.
  */
 async function selectAthletes(columns: string) {
+  // team / position: supabase_athlete_profile.sql
+  const full = await supabase.from('tbl_athletes').select(`${columns}, jersey_number, team, position`);
+  if (!full.error) return full;
   const res = await supabase.from('tbl_athletes').select(`${columns}, jersey_number`);
   if (!isMissingJerseyColumn(res.error)) return res;
   return supabase.from('tbl_athletes').select(columns);
@@ -154,7 +165,8 @@ export async function getTeamOverview(): Promise<TeamOverview> {
     selectAthletes('id, firstName, lastName, username, gender'),
     supabase
       .from('tbl_session_metrics')
-      .select('athlete_id, session_id, player_load_au, completed_at')
+      // '*' so the movement columns (supabase_movement_metrics.sql) come along when they exist
+      .select('*')
       .gte('completed_at', since28)
       .order('completed_at', { ascending: false }),
     getAthleteRealNames(),
@@ -202,11 +214,27 @@ export async function getTeamOverview(): Promise<TeamOverview> {
       acwr,
       readiness: classifyAcwr(acwr, rows.length > 0),
       sessionsLast7: acuteRows.length,
+      fatigue: computeFatigue(
+        rows.map((r: any) => ({
+          completedAt: r.completed_at,
+          load: Number(r.player_load_au) || 0,
+          totalSeconds: Number(r.total_seconds) || 0,
+          meters: Number(r.meters) || 0,
+          jumps: Number(r.jumps) || 0,
+          avgHeartRate: Number(r.avg_heart_rate) || null,
+          sprints: r.sprints ?? null,
+          accelerations: r.accelerations ?? null,
+          hrRecovery: hrRecoveryOf(Array.isArray(r.drill_breakdown) ? r.drill_breakdown : []),
+        })),
+        now
+      ),
+      team: a.team ?? null,
+      position: a.position ?? null,
     };
   });
 
   // Sort: watch first, then by last load desc
-  const order: Record<Readiness, number> = { watch: 0, moderate: 1, ready: 2, nodata: 3 };
+  const order: Record<Readiness, number> = { watch: 0, moderate: 1, ready: 2, baseline: 3, nodata: 4 };
   athletes.sort(
     (x, y) =>
       order[x.readiness] - order[y.readiness] ||
@@ -254,7 +282,7 @@ export async function getTeamOverview(): Promise<TeamOverview> {
     /* sessions table unavailable */
   }
 
-  const readinessCounts: Record<Readiness, number> = { ready: 0, moderate: 0, watch: 0, nodata: 0 };
+  const readinessCounts: Record<Readiness, number> = { ready: 0, moderate: 0, watch: 0, baseline: 0, nodata: 0 };
   athletes.forEach((a) => readinessCounts[a.readiness]++);
 
   const acwrs = athletes.map((a) => a.acwr).filter((v): v is number => v !== null);
@@ -270,6 +298,7 @@ export async function getTeamOverview(): Promise<TeamOverview> {
     teamAcwr,
     readinessCounts,
     flagged: athletes.filter((a) => a.readiness === 'watch'),
+    recoveryNeeded: athletes.filter((a) => a.fatigue.level === 'high'),
   };
 }
 
@@ -285,6 +314,9 @@ export interface AthleteDrillMetric {
   jumps: number;
   /** Absent on sessions recorded before rep counting */
   reps?: number;
+  /** The coach's sets × reps target, if the drill had one */
+  sets?: number;
+  targetReps?: number;
   avgHeartRate: number;
   maxHeartRate: number;
   playerLoadAU: number;
@@ -306,6 +338,13 @@ export interface AthleteSessionRecord {
   maxHeartRate: number;
   calories: number;
   watchName: string;
+  sprints: number | null;
+  accelerations: number | null;
+  maxSpeedKmh: number | null;
+  /** Accelerometer PlayerLoad from the watch (AU) */
+  watchLoadAu: number | null;
+  /** Seconds in each wrist orientation */
+  orientationSecs: { vertical: number; faceUp: number; faceDown: number; side: number } | null;
   drills: AthleteDrillMetric[];
 }
 
@@ -332,6 +371,11 @@ export async function getAthleteSessions(athleteId: number): Promise<AthleteSess
     maxHeartRate: r.max_heart_rate || 0,
     calories: r.calories_burned || 0,
     watchName: r.watch_name || '',
+    sprints: r.sprints ?? null,
+    accelerations: r.accelerations ?? null,
+    maxSpeedKmh: r.max_speed_kmh ?? null,
+    watchLoadAu: r.watch_load_au ?? null,
+    orientationSecs: r.orientation ?? null,
     drills: Array.isArray(r.drill_breakdown) ? r.drill_breakdown : [],
   }));
 }

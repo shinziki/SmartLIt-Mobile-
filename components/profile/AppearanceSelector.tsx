@@ -10,16 +10,10 @@ export default function AppearanceSelector() {
 
   return (
     <View style={{ gap: 8 }}>
-      <Text
-        variant="labelMedium"
-        style={[styles.label, { color: theme.colors.onSurfaceVariant }]}
-      >
-        APPEARANCE
+      <Text variant="titleSmall" style={[styles.label, { color: theme.colors.primary }]}>
+        Appearance
       </Text>
-      <Card
-        mode="elevated"
-        style={{ borderRadius: 24, backgroundColor: theme.colors.elevation.level1 }}
-      >
+      <Card mode="contained" style={{ borderRadius: 16, backgroundColor: theme.colors.elevation.level2 }}>
         <Card.Content>
           <SegmentedButtons
             value={preference}
@@ -37,6 +31,6 @@ export default function AppearanceSelector() {
 }
 
 const styles = StyleSheet.create({
-  label: { letterSpacing: 0.8, fontWeight: '700', marginLeft: 8 },
+  label: { fontWeight: '600', marginLeft: 16 },
 });
 

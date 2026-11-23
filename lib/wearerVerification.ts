@@ -54,6 +54,12 @@ const NEXT_CHECK_MIN = [15, 30] as const;
 const MAX_WAIT_FOR_BREAK_MS = 10 * 60_000;
 /** How often the athlete's phone asks whether the coach has answered (while supervised). */
 const SUPERVISION_POLL_MS = 4_000;
+/**
+ * Mid-session identity checks that ask the athlete to verify again while the watch stays
+ * on (random ones, after a brief removal, after a heart-rate jump). Off: one verification
+ * per session; set true to bring them back.
+ */
+const IDENTITY_CHECKS_ENABLED = false;
 /** The watch is taken off this many times before the coach has to confirm. */
 export const SUPERVISE_FROM_REMOVAL = 2;
 /** Heart-rate checks are more urgent: at the next rest, or mid-drill after this long. */
@@ -85,11 +91,14 @@ const randomMinutes = ([lo, hi]: readonly [number, number]) => (lo + Math.random
  */
 export async function authenticateOwner(promptMessage: string): Promise<VerifyResult> {
   const res = await requestFaceCheck(promptMessage);
-  if (res.ok) return { ok: true };
+  if (res.ok) {
+    lastFacePassAt = Date.now();
+    return { ok: true };
+  }
   return { ok: false, reason: res.reason, message: res.message };
 }
 
-/** Whether the phone is right next to the watch (best of three signal readings). */
+/** Whether the phone is right next to the watch (best of up to six signal readings). */
 export async function checkPhoneNearWatch(watchNodeId?: string): Promise<VerifyResult> {
   let rssi = await readWatchSignalStrength();
   if (rssi === null && watchNodeId) {
@@ -100,12 +109,14 @@ export async function checkPhoneNearWatch(watchNodeId?: string): Promise<VerifyR
     return {
       ok: false,
       reason: 'watch_not_connected',
-      message: "Your watch isn't connected. Open SmartAthlete on the watch and keep it near your phone.",
+      message: "Your watch isn't connected. Open SmartLit on the watch and keep it near your phone.",
     };
   }
+  // Signal readings jump around (more so on budget phones' Bluetooth chips): a few more
+  // tries before saying the phone is too far, instead of failing the athlete's check
   let best = rssi;
-  for (let i = 0; i < 2 && best < NEAR_WATCH_RSSI; i++) {
-    await new Promise((r) => setTimeout(r, 400));
+  for (let i = 0; i < 5 && best < NEAR_WATCH_RSSI; i++) {
+    await new Promise((r) => setTimeout(r, 350));
     const next = await readWatchSignalStrength();
     if (next !== null) best = Math.max(best, next);
   }
@@ -123,10 +134,30 @@ export async function checkPhoneNearWatch(watchNodeId?: string): Promise<VerifyR
  * The full wearer check: the phone is beside the watch, then fingerprint / face.
  * Proximity first, so a friend wearing the watch elsewhere can't be "verified" remotely.
  */
-export async function verifyWearer(opts: { watchNodeId?: string; promptMessage?: string }): Promise<VerifyResult> {
+export async function verifyWearer(opts: {
+  watchNodeId?: string;
+  promptMessage?: string;
+  /**
+   * At Start: a face check passed a few minutes ago (e.g. before a Bluetooth error made
+   * the athlete press Start again) still counts, so only the watch part is retried.
+   * Never used after the watch was taken off: that always needs a fresh face check.
+   */
+  reuseRecentFace?: boolean;
+}): Promise<VerifyResult> {
   const near = await checkPhoneNearWatch(opts.watchNodeId);
   if (!near.ok) return near;
+  if (opts.reuseRecentFace && lastFacePassAt && Date.now() - lastFacePassAt < RECENT_FACE_MS) return { ok: true };
   return authenticateOwner(opts.promptMessage ?? 'Verify it’s you wearing your watch');
+}
+
+/** When the last face check on this phone passed (this app run). */
+let lastFacePassAt = 0;
+const RECENT_FACE_MS = 10 * 60_000;
+
+/** Face check for Start: one that passed in the last few minutes counts (no second face check). */
+export async function authenticateOwnerOnce(promptMessage: string): Promise<VerifyResult> {
+  if (lastFacePassAt && Date.now() - lastFacePassAt < RECENT_FACE_MS) return { ok: true };
+  return authenticateOwner(promptMessage);
 }
 
 // ─── Verify once per session ─────────────────────────────────
@@ -140,6 +171,9 @@ const SESSION_VERIFIED_MAX_MS = 4 * 60 * 60_000;
 
 interface SessionVerified {
   key: string;
+  /** Other ways the same session can be identified (date + start time) */
+  altKeys?: string[];
+  /** '' when the login couldn't be read at that moment */
   userId: string;
   at: number;
 }
@@ -153,33 +187,56 @@ async function currentUserId(): Promise<string | null> {
   }
 }
 
+type SessionLike = { id?: string | number | null; date?: string; startTime?: string } | null | undefined;
+
 /** Identifies a session for "already verified" (its id, or its date and start time). */
-export function sessionVerifyKey(s: { id?: string | number | null; date?: string; startTime?: string } | null | undefined): string | null {
+export function sessionVerifyKey(s: SessionLike): string | null {
   if (!s) return null;
   if (s.id != null && String(s.id) !== '') return `id:${s.id}`;
   return s.date ? `at:${s.date}|${s.startTime ?? ''}` : null;
 }
 
-/** The athlete passed the face check for this session (check-in or start). */
-export async function rememberVerifiedForSession(key: string | null): Promise<void> {
+/** The date + start time form of a key's session (same session, whatever its id). */
+function altKeysOf(s: SessionLike): string[] {
+  return s?.date ? [`at:${s.date}|${(s.startTime ?? '').slice(0, 5)}`] : [];
+}
+
+/**
+ * The athlete passed the face check for this session (check-in or start). Pass the
+ * session itself (or just its key) so it's also recognised by its date and start time.
+ */
+export async function rememberVerifiedForSession(keyOrSession: string | null | SessionLike): Promise<void> {
+  const session = typeof keyOrSession === 'string' || keyOrSession == null ? null : keyOrSession;
+  const key = typeof keyOrSession === 'string' ? keyOrSession : sessionVerifyKey(session);
   if (!key) return;
-  const userId = await currentUserId();
-  if (!userId) return;
-  const v: SessionVerified = { key, userId, at: Date.now() };
+  const v: SessionVerified = { key, altKeys: altKeysOf(session), userId: (await currentUserId()) ?? '', at: Date.now() };
   try {
     await AsyncStorage.setItem(SESSION_VERIFIED_KEY, JSON.stringify(v));
   } catch {}
 }
 
-/** Whether this athlete already passed the face check for this session, on this phone. */
-export async function wasVerifiedForSession(key: string | null): Promise<boolean> {
-  if (!key) return false;
+/**
+ * Whether this athlete already passed the face check for this session on this phone:
+ * same session (by id, or by date + start time). Pass the session itself for the
+ * date + start time match.
+ */
+export async function wasVerifiedForSession(keyOrSession: string | null | SessionLike): Promise<boolean> {
+  const session = typeof keyOrSession === 'string' || keyOrSession == null ? null : keyOrSession;
+  const key = typeof keyOrSession === 'string' ? keyOrSession : sessionVerifyKey(session);
   try {
     const raw = await AsyncStorage.getItem(SESSION_VERIFIED_KEY);
     if (!raw) return false;
     const v = JSON.parse(raw) as SessionVerified;
-    if (v.key !== key || Date.now() - v.at > SESSION_VERIFIED_MAX_MS) return false;
-    return v.userId === (await currentUserId());
+    const age = Date.now() - v.at;
+    if (age > SESSION_VERIFIED_MAX_MS) return false;
+    // Another athlete signed in on this phone since then doesn't inherit it
+    const userId = await currentUserId();
+    if (v.userId && userId && v.userId !== userId) return false;
+    const mine = [v.key, ...(v.altKeys ?? [])];
+    const theirs = [key, ...altKeysOf(session)].filter((k): k is string => !!k);
+    // Only a face check for this same session counts: a check for an earlier session
+    // (even minutes ago) must not let the athlete skip verifying for this one
+    return theirs.some((k) => mine.includes(k));
   } catch {
     return false;
   }
@@ -302,7 +359,10 @@ class WearerGuard {
 
   private evaluate() {
     const s = trackingService.getState();
-    if (!s.isActive) {
+    // Ended (completed, End pressed, left the venue) but not saved yet (rating prompt): the
+    // athlete takes the watch off now. That's not a removal mid-session, so nothing is
+    // asked, counted or flagged anymore.
+    if (!s.isActive || s.endReason) {
       this.lockDeadline = null;
       this.check = null;
       this.emit();
@@ -405,7 +465,10 @@ class WearerGuard {
       sendWearerCheckEndToWatch(this.watchNodeId).catch(() => undefined);
     }
 
-    if (!this.check && s.isWatchConnected) {
+    // Extra identity checks (random, after a brief removal, after a heart-rate jump) are
+    // off: the athlete verifies once, and removing the watch is what locks it (first time:
+    // one more face check; from the second time: the coach confirms)
+    if (IDENTITY_CHECKS_ENABLED && !this.check && s.isWatchConnected) {
       const atBreak = s.isPaused;
       if (this.hrCheck && (atBreak || now >= this.hrCheck.since + HR_MAX_WAIT_FOR_BREAK_MS)) {
         const why = this.hrCheck.why;

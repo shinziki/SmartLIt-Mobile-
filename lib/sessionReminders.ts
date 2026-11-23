@@ -8,6 +8,7 @@ import { DbSession, getCheckInPhase } from './sessionService';
  * "Your session is starting" reminders, scheduled on the phone itself so they go off at
  * the session's start time even when the app is closed (or the phone is offline):
  *
+ *   10 minutes before     "Starts in 10 minutes: get your watch ready"
  *   at the start time     "Your clock is ticking: start your session now"
  *   5 minutes later       "You haven't started yet" (only if it still hasn't started)
  *
@@ -18,9 +19,12 @@ import { DbSession, getCheckInPhase } from './sessionService';
  */
 
 const CHANNEL_ID = 'session-alerts';
+const PRE_PREFIX = 'sa-pre-';
 const START_PREFIX = 'sa-start-';
 const NUDGE_PREFIX = 'sa-nudge-';
 const NUDGE_AFTER_MS = 5 * 60_000;
+/** Heads-up this long before the start, so the athlete is ready when the session begins. */
+const HEADS_UP_BEFORE_MS = 10 * 60_000;
 /** Only sessions starting within this long are scheduled (re-synced on every app open). */
 const LOOKAHEAD_MS = 14 * 24 * 60 * 60_000;
 
@@ -34,6 +38,24 @@ async function scheduleFor(session: DbSession, startsAt: Date): Promise<void> {
   const id = String(session.id);
   const where = session.locationType === 'at_home' ? 'At home' : session.venueName || 'the venue';
   const data = { type: 'session_start', sessionId: id };
+  const headsUpAt = startsAt.getTime() - HEADS_UP_BEFORE_MS;
+  // Learned of it less than 10 minutes before the start: heads-up right away instead
+  const headsUpWhen = Math.max(headsUpAt, Date.now() + 5_000);
+  if (headsUpWhen < startsAt.getTime() - 60_000) {
+    const minsLeft = Math.max(1, Math.round((startsAt.getTime() - headsUpWhen) / 60_000));
+    await Notifications.scheduleNotificationAsync({
+      identifier: PRE_PREFIX + id,
+      content: {
+        title: `🔔 Session starts in ${minsLeft} minute${minsLeft === 1 ? '' : 's'}`,
+        body: `${session.title} · ${where}. Put on your watch and get ready to start.`,
+        sound: true,
+        data,
+      },
+      trigger: startTrigger(new Date(headsUpWhen)),
+    });
+  } else {
+    await Notifications.cancelScheduledNotificationAsync(PRE_PREFIX + id).catch(() => undefined);
+  }
   await Notifications.scheduleNotificationAsync({
     identifier: START_PREFIX + id,
     content: {
@@ -48,7 +70,7 @@ async function scheduleFor(session: DbSession, startsAt: Date): Promise<void> {
     identifier: NUDGE_PREFIX + id,
     content: {
       title: 'You haven’t started yet',
-      body: `${session.title} began 5 minutes ago. Open SmartAthlete and tap Start Session.`,
+      body: `${session.title} began 5 minutes ago. Open SmartLit and tap Start Session.`,
       sound: true,
       data,
     },
@@ -85,7 +107,7 @@ export async function syncSessionReminders(
     const have = new Set<string>();
     for (const n of scheduled) {
       const ident = n.identifier;
-      const prefix = ident.startsWith(START_PREFIX) ? START_PREFIX : ident.startsWith(NUDGE_PREFIX) ? NUDGE_PREFIX : null;
+      const prefix = [PRE_PREFIX, START_PREFIX, NUDGE_PREFIX].find((p) => ident.startsWith(p)) ?? null;
       if (!prefix) continue;
       const id = ident.slice(prefix.length);
       if (!wanted.has(id)) await Notifications.cancelScheduledNotificationAsync(ident);
@@ -131,6 +153,7 @@ export async function scheduleSessionReminders(session: DbSession | null | undef
 export async function cancelSessionReminders(sessionId: string | number | null | undefined): Promise<void> {
   if (sessionId == null) return;
   const id = String(sessionId);
+  await Notifications.cancelScheduledNotificationAsync(PRE_PREFIX + id).catch(() => undefined);
   await Notifications.cancelScheduledNotificationAsync(START_PREFIX + id).catch(() => undefined);
   await Notifications.cancelScheduledNotificationAsync(NUDGE_PREFIX + id).catch(() => undefined);
   // Already showing? Take it away too

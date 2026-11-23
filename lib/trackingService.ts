@@ -5,6 +5,7 @@ import {
   SessionDrill,
   markSessionFinished,
   recordSessionProgress,
+  type SessionProgress,
   saveCompletedSessionMetrics,
 } from './sessionService';
 import {
@@ -14,6 +15,7 @@ import {
 import { SensorProfile } from '@/constants/sensorProfiles';
 import type { WatchDrillRecord } from './ble-manager';
 import { computeSessionLoadAU } from './workload';
+import { MovementAnalyzer } from './movementAnalytics';
 
 // ─── Types ────────────────────────────────────────────────────
 
@@ -34,6 +36,8 @@ export interface DrillLiveMetrics {
   avgHeartRate: number;
   playerLoadAU: number;
   hrRecoveryDrop: number;
+  sprints?: number;
+  accelerations?: number;
 }
 
 export interface CompletedDrillMetrics {
@@ -49,10 +53,16 @@ export interface CompletedDrillMetrics {
   jumps: number;
   /** Absent on sessions recorded before rep counting */
   reps?: number;
+  /** The coach's sets × reps target for this drill, if any (lib/drillTargets.ts) */
+  sets?: number;
+  targetReps?: number;
   avgHeartRate: number;
   maxHeartRate: number;
   playerLoadAU: number;
   hrRecoveryDrop: number;
+  /** Sprints / accelerations detected from the watch's speed (absent on older sessions) */
+  sprints?: number;
+  accelerations?: number;
   /** The watch was out of range during this drill, so the phone's numbers are incomplete */
   watchGap?: boolean;
   /** Numbers replaced by the record the watch kept while out of range */
@@ -84,6 +94,16 @@ export interface LiveTrackingState {
   /** Live speed (km/h) and cadence (spm) reported by the watch; null until it reports them */
   speedKmh: number | null;
   cadenceSpm: number | null;
+  /** Movement analytics from the speed stream (lib/movementAnalytics.ts) */
+  sprints: number;
+  accelerations: number;
+  maxSpeedKmh: number;
+  highSpeedSeconds: number;
+  /** Live wrist tilt from the watch (degrees), null until reported */
+  wristPitch: number | null;
+  wristRoll: number | null;
+  /** Seconds in each wrist orientation this session (from the watch) */
+  orientationSecs: OrientationSecs | null;
   /** Sensor profile the watch confirmed it is running for the current workout */
   watchSensorProfile: SensorProfile | null;
   /** Token sent to the watch with START_SESSION; telemetry from any other run is ignored */
@@ -162,6 +182,20 @@ export interface CompletedSessionMetrics {
   completedAt: string;
   drillBreakdown: CompletedDrillMetrics[];
   endReason?: SessionEndReason;
+  sprints?: number;
+  accelerations?: number;
+  maxSpeedKmh?: number;
+  highSpeedSeconds?: number;
+  /** Seconds in each wrist orientation (from the watch) */
+  orientationSecs?: OrientationSecs | null;
+}
+
+/** Time (s) the watch spent in each wrist orientation */
+export interface OrientationSecs {
+  vertical: number;
+  faceUp: number;
+  faceDown: number;
+  side: number;
 }
 
 const STORAGE_ACTIVE_TRACKING = '@smartathlete_active_tracking_v1';
@@ -210,6 +244,13 @@ const DEFAULT_STATE: LiveTrackingState = {
   caloriesBurned: 0,
   speedKmh: null,
   cadenceSpm: null,
+  sprints: 0,
+  accelerations: 0,
+  maxSpeedKmh: 0,
+  highSpeedSeconds: 0,
+  wristPitch: null,
+  wristRoll: null,
+  orientationSecs: null,
   watchSensorProfile: null,
   watchSessionId: null,
   endReason: null,
@@ -295,6 +336,17 @@ class TrackingService {
   private drillBaselineSecs: number = 0;
   private drillStartHr: number = 0;
   private drillHrStats = new HrStats();
+  private drillBaselineSprints: number = 0;
+  private drillBaselineAccels: number = 0;
+  private movement = new MovementAnalyzer();
+  // The watch counts explosive starts itself from its accelerometer (newer builds)
+  private hasWatchAccel = false;
+
+  /** Drill baselines for sprints/accelerations follow the other drill baselines. */
+  private resetMovementBaselines() {
+    this.drillBaselineSprints = this.state.sprints;
+    this.drillBaselineAccels = this.state.accelerations;
+  }
 
   // True once the watch streams its own accelerometer PlayerLoad
   private hasWatchLoad: boolean = false;
@@ -332,6 +384,12 @@ class TrackingService {
             activeDrillMetrics: parsed.activeDrillMetrics || { ...DEFAULT_DRILL_METRICS },
             completedDrills: parsed.completedDrills || [],
           };
+          this.movement = new MovementAnalyzer({
+            sprints: this.state.sprints,
+            accelerations: this.state.accelerations,
+            maxSpeedKmh: this.state.maxSpeedKmh,
+            highSpeedSeconds: this.state.highSpeedSeconds,
+          });
           if (!this.state.isPaused) {
             this.startInterval();
           }
@@ -435,6 +493,8 @@ class TrackingService {
       avgHeartRate: avgHr,
       playerLoadAU: drillLoad,
       hrRecoveryDrop: recoveryDrop,
+      sprints: Math.max(0, this.state.sprints - this.drillBaselineSprints),
+      accelerations: Math.max(0, this.state.accelerations - this.drillBaselineAccels),
     };
   }
 
@@ -464,10 +524,14 @@ class TrackingService {
       meters: metrics.meters,
       jumps: metrics.jumps,
       reps: metrics.reps,
+      sets: drill?.sets,
+      targetReps: drill?.reps,
       avgHeartRate: metrics.avgHeartRate,
       maxHeartRate: metrics.peakHeartRate,
       playerLoadAU: metrics.playerLoadAU,
       hrRecoveryDrop: metrics.hrRecoveryDrop,
+      sprints: metrics.sprints ?? 0,
+      accelerations: metrics.accelerations ?? 0,
       watchGap: this.state.watchGapInDrill || undefined,
     };
     const early = this.state.pendingWatchRecords.find((r) => r.index === drillIndex);
@@ -497,6 +561,7 @@ class TrackingService {
       jumps: rec.jumps,
       reps: rec.reps,
       playerLoadAU: Math.round(rec.load * 10) / 10,
+      ...(typeof rec.accelerations === 'number' ? { accelerations: rec.accelerations } : {}),
       avgHeartRate: rec.avgHeartRate > 30 ? rec.avgHeartRate : drill.avgHeartRate,
       maxHeartRate: rec.maxHeartRate > 30 ? rec.maxHeartRate : drill.maxHeartRate,
       watchGap: false,
@@ -708,6 +773,10 @@ class TrackingService {
     this.drillBaselineSecs = 0;
     this.drillStartHr = 0;
     this.drillHrStats = new HrStats();
+    this.drillBaselineSprints = 0;
+    this.drillBaselineAccels = 0;
+    this.movement = new MovementAnalyzer();
+    this.hasWatchAccel = false;
 
     this.state = {
       ...DEFAULT_STATE,
@@ -785,6 +854,7 @@ class TrackingService {
       this.drillBaselineSecs = this.state.elapsedSeconds;
       this.drillStartHr = this.state.heartRate > 30 ? this.state.heartRate : 0;
       this.drillHrStats = new HrStats(this.state.heartRate);
+      this.resetMovementBaselines();
       this.state.watchGapInDrill = !this.state.isWatchConnected;
 
       this.recalculateActiveDrillMetrics();
@@ -808,6 +878,7 @@ class TrackingService {
       this.drillBaselineSecs = this.state.elapsedSeconds;
       this.drillStartHr = this.state.heartRate > 30 ? this.state.heartRate : 0;
       this.drillHrStats = new HrStats(this.state.heartRate);
+      this.resetMovementBaselines();
       this.state.watchGapInDrill = !this.state.isWatchConnected;
 
       this.recalculateActiveDrillMetrics();
@@ -840,6 +911,11 @@ class TrackingService {
     blips?: number;
     hrAnomalies?: number;
     jumpsRejected?: number;
+    accBursts?: number;
+    burstSpeed?: number;
+    pitch?: number;
+    roll?: number;
+    orientationSecs?: [number, number, number, number];
   }) {
     if (!this.state.isActive) return;
 
@@ -900,6 +976,7 @@ class TrackingService {
         this.drillBaselineSecs = typeof data.secs === 'number' ? data.secs : this.state.elapsedSeconds;
         this.drillStartHr = this.state.heartRate > 30 ? this.state.heartRate : 0;
         this.drillHrStats = new HrStats(this.state.heartRate);
+      this.resetMovementBaselines();
       this.state.watchGapInDrill = !this.state.isWatchConnected;
       }
     }
@@ -943,10 +1020,32 @@ class TrackingService {
         this.hasWatchLoad = true;
         this.state.playerLoadAU = Math.round(data.load * 10) / 10;
       }
-      if (typeof data.speed === 'number') this.state.speedKmh = data.speed;
+      if (typeof data.speed === 'number') {
+        this.state.speedKmh = data.speed;
+        if (!this.state.isPaused && !this.state.watchLocked) {
+          // The 3-s burst speed (newer watch builds) catches sprints the 10-s average hides
+          this.movement.add(typeof data.burstSpeed === 'number' ? data.burstSpeed : data.speed);
+          const c = this.movement.counts;
+          this.state.sprints = c.sprints;
+          if (!this.hasWatchAccel) this.state.accelerations = c.accelerations;
+          this.state.maxSpeedKmh = c.maxSpeedKmh;
+          this.state.highSpeedSeconds = Math.round(c.highSpeedSeconds);
+        }
+      }
+      // Accelerometer-detected explosive starts from the watch replace the speed-based count
+      if (typeof data.accBursts === 'number') {
+        this.hasWatchAccel = true;
+        this.state.accelerations = Math.max(this.state.accelerations, data.accBursts);
+      }
       if (typeof data.cadence === 'number') this.state.cadenceSpm = data.cadence;
     }
     if (data.profile) this.state.watchSensorProfile = data.profile;
+    if (typeof data.pitch === 'number') this.state.wristPitch = data.pitch;
+    if (typeof data.roll === 'number') this.state.wristRoll = data.roll;
+    if (data.orientationSecs) {
+      const [vertical, faceUp, faceDown, side] = data.orientationSecs;
+      this.state.orientationSecs = { vertical, faceUp, faceDown, side };
+    }
 
     if (!this.hasWatchLoad) this.state.playerLoadAU = this.estimateLoad();
     this.state.caloriesBurned = Math.round(this.state.steps * 0.052);
@@ -1003,6 +1102,8 @@ class TrackingService {
         meters: 0,
         jumps: 0,
         reps: 0,
+        sets: drill?.sets,
+        targetReps: drill?.reps,
         avgHeartRate: 0,
         maxHeartRate: 0,
         playerLoadAU: 0,
@@ -1050,6 +1151,11 @@ class TrackingService {
       watchName: this.state.watchName,
       completedAt: new Date().toISOString(),
       drillBreakdown: [...this.state.completedDrills],
+      sprints: this.state.sprints,
+      accelerations: this.state.accelerations,
+      maxSpeedKmh: this.state.maxSpeedKmh,
+      highSpeedSeconds: this.state.highSpeedSeconds,
+      orientationSecs: this.state.orientationSecs,
       endReason:
         this.state.endReason ??
         (this.state.drills.length > 0 && this.state.completedDrills.length >= this.state.drills.length
@@ -1065,6 +1171,8 @@ class TrackingService {
     this.hrStats = new HrStats();
     this.drillHrStats = new HrStats();
     this.hasWatchLoad = false;
+    this.hasWatchAccel = false;
+    this.movement = new MovementAnalyzer();
     this.notify();
 
     // Save to completed sessions history
@@ -1083,9 +1191,25 @@ class TrackingService {
     // This athlete is done with the session: never offer it again (works offline)
     await markSessionFinished(summary.sessionId, athleteId).catch(() => undefined);
 
-    // Save to database (including Player Load AU)
+    // Save to database (including Player Load AU), then the final progress. Not awaited:
+    // the result is kept on the phone first and history shows it straight away, so the
+    // summary screen doesn't wait for a slow connection
+    void this.uploadFinishedSession(summary, athleteId, totalDrills, verify);
+
+    // Clears the stored run, or stores the new one if a session already started
+    await this.persistActiveState();
+
+    return summary;
+  }
+
+  private async uploadFinishedSession(
+    summary: CompletedSessionMetrics,
+    athleteId: number | null | undefined,
+    totalDrills: number,
+    verify: Pick<SessionProgress, 'verifyStatus' | 'verifyReason' | 'verifyFails'>
+  ): Promise<void> {
     try {
-      await saveCompletedSessionMetrics(summary, athleteId);
+      await saveCompletedSessionMetrics(summary, athleteId ?? undefined);
     } catch (err) {
       console.warn('[trackingService] Failed to save session metrics to DB:', err);
     }
@@ -1109,11 +1233,6 @@ class TrackingService {
         verifyFails: verify.verifyFails,
       }).catch(() => undefined);
     }
-
-    // Clears the stored run, or stores the new one if a session already started
-    await this.persistActiveState();
-
-    return summary;
   }
 
   private startInterval() {

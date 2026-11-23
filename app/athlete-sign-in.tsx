@@ -1,4 +1,4 @@
-import { findAccountByEmail, loginEmailForUsername } from '@/lib/accountLookup';
+import { findAccountByEmail, loginEmailForUsername, signInWithAccountPassword } from '@/lib/accountLookup';
 import { saveSignedInRole } from '@/lib/authRole';
 import { hashPassword, verifyPassword } from '@/lib/privacy';
 import { supabase } from '@/lib/supabase';
@@ -14,7 +14,8 @@ import {
 import {
   Avatar,
   Button,
-  Divider,
+  Icon,
+  IconButton,
   Snackbar,
   Text,
   TextInput,
@@ -56,6 +57,16 @@ export default function AthleteSignInScreen() {
         console.error('Supabase lookup error:', lookupError.message);
       }
 
+      // Couldn't check (slow / no connection): that's not "no account", say so
+      if (!athleteData && lookupError) {
+        setError(
+          "Couldn't reach the server to check your account. Check your internet connection and try again."
+        );
+        setSnackbarVisible(true);
+        setLoading(false);
+        return;
+      }
+
       if (!athleteData) {
         setError('No athlete account found with that username or email.');
         setSnackbarVisible(true);
@@ -92,10 +103,7 @@ export default function AthleteSignInScreen() {
         return;
       }
 
-      const { error: signInError } = await supabase.auth.signInWithPassword({
-        email: loginEmail,
-        password: password,
-      });
+      const signInError = await signInWithAccountPassword('athlete', input, loginEmail, password);
 
       if (signInError) {
         console.warn('Supabase Auth error:', signInError.message);
@@ -131,25 +139,16 @@ export default function AthleteSignInScreen() {
           showsVerticalScrollIndicator={false}
         >
           {/* ─── Branding Section ─── */}
+          {router.canGoBack() && (
+            <IconButton icon="arrow-left" onPress={() => router.back()} accessibilityLabel="Back" style={styles.backButton} />
+          )}
           <View style={styles.brandingSection}>
             <Avatar.Icon
-              size={72}
-              icon="account"
-              style={{ backgroundColor: theme.colors.primary }}
-              color={theme.colors.onPrimary}
+              size={64}
+              icon="run-fast"
+              style={{ backgroundColor: theme.colors.primaryContainer }}
+              color={theme.colors.onPrimaryContainer}
             />
-            <Text
-              variant="headlineMedium"
-              style={[styles.appTitle, { color: theme.colors.onBackground }]}
-            >
-              SmartAthlete
-            </Text>
-            <Text
-              variant="bodyMedium"
-              style={{ color: theme.colors.onSurfaceVariant }}
-            >
-              EVSU Ormoc · Athletic Management
-            </Text>
           </View>
 
           {/* ─── Form Section ─── */}
@@ -158,13 +157,13 @@ export default function AthleteSignInScreen() {
               variant="headlineSmall"
               style={[styles.formTitle, { color: theme.colors.onBackground }]}
             >
-              Athlete Sign In
+              Athlete sign in
             </Text>
             <Text
               variant="bodyMedium"
               style={[styles.formSubtitle, { color: theme.colors.onSurfaceVariant }]}
             >
-              Use your athlete credentials
+              Welcome to SmartLit
             </Text>
 
             {/* Username Input */}
@@ -225,60 +224,32 @@ export default function AthleteSignInScreen() {
               loading={loading}
               disabled={loading}
             >
-              Sign In
+              Sign in
             </Button>
 
-            {/* Create Account Button */}
-            <Button
-              mode="contained-tonal"
-              onPress={() => router.push('/athlete-register')}
-              style={styles.signInButton}
-              contentStyle={styles.signInButtonContent}
-              labelStyle={styles.signInButtonLabel}
-              disabled={loading}
-            >
-              Create Account
-            </Button>
-
-            {/* Divider with "or" */}
-            <View style={styles.dividerRow}>
-              <Divider style={styles.dividerLine} />
-              <Text
-                variant="bodySmall"
-                style={[styles.dividerText, { color: theme.colors.onSurfaceVariant }]}
-              >
-                or
+            {/* New here? */}
+            <View style={styles.linkRow}>
+              <Text variant="bodyMedium" style={{ color: theme.colors.onSurfaceVariant }}>
+                New here?
               </Text>
-              <Divider style={styles.dividerLine} />
+              <Button mode="text" compact onPress={() => router.push('/athlete-register')} disabled={loading}>
+                Create an account
+              </Button>
             </View>
-
-            {/* Coach Sign-In Navigation */}
-            <Button
-              mode="outlined"
-              onPress={() => router.push('/coach-sign-in')}
-              style={styles.coachButton}
-              contentStyle={styles.coachButtonContent}
-              disabled={loading}
-            >
-              Sign in as Coach
-            </Button>
+            <View style={styles.linkRow}>
+              <Text variant="bodyMedium" style={{ color: theme.colors.onSurfaceVariant }}>
+                Are you a coach?
+              </Text>
+              <Button mode="text" compact onPress={() => router.replace('/coach-sign-in')} disabled={loading}>
+                Coach sign in
+              </Button>
+            </View>
           </View>
 
           {/* ─── Footer ─── */}
           <View style={styles.footer}>
-            <Text
-              variant="bodySmall"
-              style={[styles.footerText, { color: theme.colors.onSurfaceVariant }]}
-            >
-              By signing in you agree to our{' '}
-              <Text
-                variant="bodySmall"
-                style={{ color: theme.colors.primary, textDecorationLine: 'underline' }}
-                onPress={() => { }}
-              >
-                Terms of Use
-              </Text>
-              . Data is{'\n'}protected under RA 10173.
+            <Text variant="bodySmall" style={[styles.footerText, { color: theme.colors.onSurfaceVariant }]}>
+              © 2026 SmartLit. All Rights Reserved
             </Text>
           </View>
         </ScrollView>
@@ -314,8 +285,17 @@ const styles = StyleSheet.create({
 
   // ─── Branding ───
   brandingSection: {
+    alignItems: 'flex-start',
+    marginBottom: 24,
+  },
+  backButton: {
+    marginLeft: -12,
+    marginBottom: 8,
+  },
+  linkRow: {
+    flexDirection: 'row',
     alignItems: 'center',
-    marginBottom: 32,
+    justifyContent: 'center',
   },
   appTitle: {
     fontWeight: '700',
@@ -328,7 +308,7 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   formTitle: {
-    fontWeight: '600',
+    fontWeight: '400',
     marginBottom: 4,
   },
   formSubtitle: {
@@ -339,7 +319,7 @@ const styles = StyleSheet.create({
     backgroundColor: 'transparent',
   },
   inputOutline: {
-    borderRadius: 12,
+    borderRadius: 4,
   },
   forgotPasswordRow: {
     alignItems: 'flex-end',
@@ -352,8 +332,8 @@ const styles = StyleSheet.create({
 
   // ─── Sign In Button ───
   signInButton: {
-    borderRadius: 24,
-    marginBottom: 20,
+    marginTop: 8,
+    marginBottom: 16,
   },
   signInButtonContent: {
     paddingVertical: 6,
@@ -361,7 +341,6 @@ const styles = StyleSheet.create({
   signInButtonLabel: {
     fontSize: 16,
     fontWeight: '600',
-    letterSpacing: 0.5,
   },
 
   // ─── Divider ───
@@ -389,8 +368,11 @@ const styles = StyleSheet.create({
 
   // ─── Footer ───
   footer: {
+    flexDirection: 'row',
     alignItems: 'center',
-    paddingTop: 8,
+    justifyContent: 'center',
+    gap: 6,
+    paddingTop: 24,
   },
   footerText: {
     textAlign: 'center',

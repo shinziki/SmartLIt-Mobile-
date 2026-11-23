@@ -1,6 +1,6 @@
 import { Tabs, router } from 'expo-router';
 import React, { useEffect } from 'react';
-import { Alert, AppState, Platform } from 'react-native';
+import { Alert, AppState } from 'react-native';
 import {
   ackWatchUnlinkNotice,
   replyToWatchUnlink,
@@ -12,8 +12,17 @@ import { lookupActiveDeviceLink, unlinkWatchDeviceOfflineSafe } from '@/lib/devi
 import { whenConsented } from '@/lib/privacyConsent';
 import { keepPushRegistered, listenForNotificationTaps } from '@/lib/pushNotifications';
 import { supabase } from '@/lib/supabase';
-import { Icon, useTheme } from 'react-native-paper';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { getPendingSyncCount, subscribeSyncStatus } from '@/lib/sessionService';
+import { updateSyncPendingReminder } from '@/lib/trainingAlerts';
+import { createNavigationBar, tabScreenOptions } from '@/components/ui/NavigationBar';
+import { useReducedMotion } from 'react-native-reanimated';
+
+const AthleteNavBar = createNavigationBar([
+  { name: 'home', label: 'Home', icon: 'home-outline', activeIcon: 'home' },
+  { name: 'check-in', label: 'Check in', icon: 'clipboard-check-outline', activeIcon: 'clipboard-check' },
+  { name: 'history', label: 'History', icon: 'history', activeIcon: 'history' },
+  { name: 'profile', label: 'Profile', icon: 'account-circle-outline', activeIcon: 'account-circle' },
+]);
 
 /**
  * Athlete tab layout with Material 3 bottom navigation.
@@ -23,11 +32,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
  * via navigation from within tab screens.
  */
 export default function AthleteLayout() {
-  const theme = useTheme();
-  const insets = useSafeAreaInsets();
-
-  const TAB_BAR_HEIGHT = 68;
-
+  const reduceMotion = useReducedMotion();
   // Keep the athlete's watch connected while the app is open (works offline: the
   // linked watch is remembered on the phone). Paused in the background.
   useEffect(() => {
@@ -51,6 +56,15 @@ export default function AthleteLayout() {
       stopWatchLink();
     };
   }, []);
+
+  // "Wearable sync pending" reminder while watch results wait on the phone for internet
+  useEffect(
+    () =>
+      subscribeSyncStatus(() => {
+        getPendingSyncCount().then(updateSyncPendingReminder).catch(() => undefined);
+      }),
+    []
+  );
 
   // Push notifications (new sessions) even when the app is closed; tap opens Check-in.
   // Re-registers on a new token or when the app returns while not yet registered.
@@ -116,64 +130,29 @@ export default function AthleteLayout() {
     });
   }, []);
 
+  // Back follows the order screens were opened (e.g. Athletes -> athlete detail -> back
+  // returns to Athletes), instead of always jumping to the first tab
   return (
     <Tabs
-      screenOptions={{
-        headerShown: false,
-        tabBarActiveTintColor: theme.colors.primary,
-        tabBarInactiveTintColor: theme.colors.onSurfaceVariant,
-        tabBarStyle: {
-          backgroundColor: theme.colors.elevation.level2,
-          borderTopWidth: 0,
-          elevation: 0,
-          height: Platform.OS === 'ios' ? 88 : TAB_BAR_HEIGHT + insets.bottom,
-          paddingBottom: Platform.OS === 'ios' ? 28 : insets.bottom + 10,
-          paddingTop: 8,
-        },
-        tabBarLabelStyle: {
-          fontSize: 12,
-          fontWeight: '600',
-        },
-        tabBarItemStyle: {
-          gap: 4,
-        },
-      }}
+      backBehavior="history"
+      tabBar={(props) => <AthleteNavBar {...props} />}
+      screenOptions={tabScreenOptions(reduceMotion)}
     >
       <Tabs.Screen
         name="home"
-        options={{
-          title: 'Home',
-          tabBarIcon: ({ color, size }) => (
-            <Icon source="home" size={size ?? 24} color={color} />
-          ),
-        }}
+        options={{ title: 'Home' }}
       />
       <Tabs.Screen
         name="history"
-        options={{
-          title: 'History',
-          tabBarIcon: ({ color, size }) => (
-            <Icon source="history" size={size ?? 24} color={color} />
-          ),
-        }}
+        options={{ title: 'History' }}
       />
       <Tabs.Screen
         name="check-in"
-        options={{
-          title: 'Check in',
-          tabBarIcon: ({ color, size }) => (
-            <Icon source="clipboard-check-outline" size={size ?? 24} color={color} />
-          ),
-        }}
+        options={{ title: 'Check in' }}
       />
       <Tabs.Screen
         name="profile"
-        options={{
-          title: 'Profile',
-          tabBarIcon: ({ color, size }) => (
-            <Icon source="account-circle-outline" size={size ?? 24} color={color} />
-          ),
-        }}
+        options={{ title: 'Profile' }}
       />
       {/* Hide utility screens from tab bar but keep them navigable */}
       <Tabs.Screen

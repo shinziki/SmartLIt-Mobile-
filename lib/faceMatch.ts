@@ -25,6 +25,24 @@ import { supabase } from './supabase';
 
 /** Similarity at or above this = same person. Raise to be stricter, lower if real athletes fail. */
 export const FACE_MATCH_THRESHOLD = 0.55;
+
+/**
+ * Adaptive references ("live templates"): after a confident pass, the live face from this
+ * phone's own front camera is kept as an extra reference. A cheap front camera's pictures
+ * look quite different from the profile picture (often taken with a better camera), but
+ * very much like its own earlier pictures, so later checks pass at the first try.
+ *
+ * Safeguards so a reference can't drift to someone else:
+ *   - only added when the face matched the profile picture itself, clearly
+ *   - matching a live reference must be closer (LIVE_MATCH_THRESHOLD) and the face must
+ *     still look like the profile picture (LIVE_PROFILE_FLOOR)
+ *   - cleared whenever the profile picture changes
+ */
+export const LIVE_ENROL_MIN = 0.6;
+export const LIVE_MATCH_THRESHOLD = 0.68;
+export const LIVE_PROFILE_FLOOR = 0.42;
+const MAX_LIVE_TEMPLATES = 5;
+const LIVE_TEMPLATES_KEY = '@smartathlete_face_live_v1:';
 /** The turned-head shot must look like the same person as the straight shot (looser: it's turned). */
 export const SAME_PERSON_THRESHOLD = 0.35;
 
@@ -252,6 +270,44 @@ interface StoredTemplate {
 export interface ProfileFace {
   fp: Float32Array;
   fpMirror: Float32Array;
+  /** Which profile picture (its update time); live references belong to one picture */
+  version?: string;
+  /** Live references from this phone's camera (see LIVE_ENROL_MIN) */
+  live?: Float32Array[];
+  userId?: string;
+}
+
+interface StoredLive {
+  version: string;
+  fps: number[][];
+}
+
+async function loadLiveTemplates(userId: string, version: string | undefined): Promise<Float32Array[]> {
+  if (!version) return [];
+  try {
+    const raw = await AsyncStorage.getItem(LIVE_TEMPLATES_KEY + userId);
+    if (!raw) return [];
+    const s = JSON.parse(raw) as StoredLive;
+    // A different profile picture: its references no longer apply
+    if (s.version !== version) return [];
+    return s.fps.map((f) => Float32Array.from(f));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * After a passed check: keep this live face as a reference for next time (newest kept),
+ * only when it clearly matched the profile picture itself.
+ */
+export async function rememberLiveFace(profile: ProfileFace, fp: Float32Array): Promise<void> {
+  if (!profile.userId || !profile.version) return;
+  if (profileScore(fp, profile) < LIVE_ENROL_MIN) return;
+  const fps = [...(profile.live ?? []), fp].slice(-MAX_LIVE_TEMPLATES);
+  const s: StoredLive = { version: profile.version, fps: fps.map((f) => Array.from(f)) };
+  try {
+    await AsyncStorage.setItem(LIVE_TEMPLATES_KEY + profile.userId, JSON.stringify(s));
+  } catch {}
 }
 
 async function signedInUserId(): Promise<string | null> {
@@ -283,10 +339,16 @@ export async function getProfileFace(): Promise<ProfileFace | { error: ProfileFa
       oldStored = raw ? (JSON.parse(raw) as StoredTemplate) : null;
     } catch {}
   }
-  const fromStored = (t: StoredTemplate): ProfileFace => ({
+  const fromStoredBase = (t: StoredTemplate): ProfileFace => ({
     fp: Float32Array.from(t.fp),
     fpMirror: Float32Array.from(t.fpMirror),
+    version: t.version,
+    userId,
   });
+  // Old (v1) templates were made differently: no live references with them
+  const live = stored ? await loadLiveTemplates(userId, stored.version) : [];
+  const fromStored = (t: StoredTemplate): ProfileFace =>
+    t === stored ? { ...fromStoredBase(t), live } : fromStoredBase(t);
 
   // Which picture is current?
   let row: { storage_path: string; updated_at: string } | null = null;
@@ -322,16 +384,29 @@ export async function getProfileFace(): Promise<ProfileFace | { error: ProfileFa
     try {
       downloaded.delete();
     } catch {}
-    return { fp, fpMirror };
+    // New picture: references made against the old one don't apply
+    return { fp, fpMirror, version: row.updated_at, userId, live: [] };
   } catch {
     if (stored) return fromStored(stored);
     return oldStored ? fromStored(oldStored) : { error: 'needs_internet' };
   }
 }
 
-/** How closely a live face matches the profile picture (either way round: selfies are mirrored). */
-export function matchToProfile(live: Float32Array, profile: ProfileFace): number {
+/** How closely a live face matches the profile picture itself (either way round: selfies are mirrored). */
+export function profileScore(live: Float32Array, profile: ProfileFace): number {
   return Math.max(similarity(live, profile.fp), similarity(live, profile.fpMirror));
+}
+
+/**
+ * Whether a live face is the athlete, as a score on the FACE_MATCH_THRESHOLD scale:
+ * the profile picture's score, or (when a live reference from this phone matches closely
+ * and the face still resembles the profile picture) a passing score from the references.
+ */
+export function matchToProfile(live: Float32Array, profile: ProfileFace): number {
+  const direct = profileScore(live, profile);
+  if (direct >= FACE_MATCH_THRESHOLD || !profile.live?.length || direct < LIVE_PROFILE_FLOOR) return direct;
+  const bestLive = Math.max(...profile.live.map((r) => similarity(live, r)));
+  return bestLive >= LIVE_MATCH_THRESHOLD ? Math.max(direct, FACE_MATCH_THRESHOLD) : direct;
 }
 
 /**
