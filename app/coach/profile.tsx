@@ -3,12 +3,14 @@ import PersonalInfoCard from '@/components/profile/PersonalInfoCard';
 import ProfileAvatar from '@/components/profile/ProfileAvatar';
 import { MenuGroup, MenuRow, SectionHeader } from '@/components/profile/ProfileMenu';
 import { signOutOnThisPhone } from '@/lib/authRole';
+import { getActiveTeamId, useActiveTeamChange } from '@/lib/coachTeams';
 import { clearCoachLogin } from '@/lib/coachSession';
 import { getCachedCoachPhotoUrl, getCoachPhotoUrl } from '@/lib/profilePhoto';
 import { getJerseyNumbersByAthlete } from '@/lib/coachService';
 import { formatDateTime, formatDuration, promptExport } from '@/lib/exportReport';
+import { isDebugAdmin } from '@/lib/watchRecordingsExport';
 import { getAthleteRealNames, realNameOr } from '@/lib/athleteNames';
-import { maskName } from '@/lib/privacy';
+import { hashPassword, maskName } from '@/lib/privacy';
 import { clearIdentityCache, getCurrentCoachRecord, getUpcomingSessions } from '@/lib/sessionService';
 import { supabase } from '@/lib/supabase';
 import Constants from 'expo-constants';
@@ -83,6 +85,15 @@ export default function CoachProfileScreen() {
   const [checkInCount, setCheckInCount] = useState<number | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [exporting, setExporting] = useState(false);
+  // Developers (tbl_debug_admins) also get the watch test recordings
+  const [debugAdmin, setDebugAdmin] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    isDebugAdmin().then((ok) => !cancelled && setDebugAdmin(ok), () => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const [savingProfile, setSavingProfile] = useState(false);
   const [inlineFields, setInlineFields] = useState({
@@ -157,8 +168,9 @@ export default function CoachProfileScreen() {
         setCoachId(record?.id ?? null);
 
         try {
+          const teamId = await getActiveTeamId();
           const [athletesRes, sessions] = await Promise.all([
-            supabase.from('tbl_athletes').select('*', { count: 'exact', head: true }),
+            supabase.from('tbl_athletes').select('*', { count: 'exact', head: true }).eq('team_id', teamId ?? -1),
             getUpcomingSessions(),
           ]);
           setAthleteCount(athletesRes?.count ?? 0);
@@ -186,6 +198,11 @@ export default function CoachProfileScreen() {
       loadProfile(false);
     }, [loadProfile])
   );
+
+  // Another team picked: its athlete / session counts
+  useActiveTeamChange(() => {
+    loadProfile(false);
+  });
 
   const handleSignOut = () => {
     Alert.alert('Sign Out', 'Are you sure you want to sign out?', [
@@ -253,6 +270,14 @@ export default function CoachProfileScreen() {
     try {
       const { error } = await supabase.auth.updateUser({ password: newPw });
       if (error) throw error;
+      // The sign-in screen checks this copy too: keep it the same
+      if (coachId != null) {
+        const passwordHash = hashPassword(newPw);
+        await supabase
+          .from('tbl_coaches')
+          .update({ password: passwordHash, confirmPassword: passwordHash })
+          .eq('id', coachId);
+      }
       setPwVisible(false);
       setNewPw('');
       setConfirmPw('');
@@ -267,17 +292,20 @@ export default function CoachProfileScreen() {
   const handleExportTeamReport = async () => {
     setExporting(true);
     try {
+      // The report covers the team the coach is looking at
+      const teamId = await getActiveTeamId();
       const [metricsRes, athletesRes, jerseys, realNames] = await Promise.all([
         supabase
           .from('tbl_session_metrics')
           .select('*')
           .order('completed_at', { ascending: false }),
-        supabase.from('tbl_athletes').select('id, firstName, lastName, username'),
+        supabase.from('tbl_athletes').select('id, firstName, lastName, username').eq('team_id', teamId ?? -1),
         getJerseyNumbersByAthlete(),
         getAthleteRealNames(),
       ]);
       if (metricsRes.error) throw metricsRes.error;
-      const metrics = metricsRes.data ?? [];
+      const teamAthleteIds = new Set((athletesRes.data ?? []).map((a: any) => Number(a.id)));
+      const metrics = (metricsRes.data ?? []).filter((m: any) => teamAthleteIds.has(Number(m.athlete_id)));
       if (metrics.length === 0) {
         Alert.alert('Nothing to export', 'No athlete sessions have been recorded yet.');
         return;
@@ -435,12 +463,41 @@ export default function CoachProfileScreen() {
 
             <MenuGroup label="Team">
               <MenuRow
+                icon="account-group-outline"
+                title="Teams & codes"
+                subtitle="Create teams and share the codes athletes join with"
+                onPress={() => router.push('/coach/teams' as any)}
+              />
+              <MenuRow
+                icon="file-chart-outline"
+                title="Reports"
+                subtitle="Team workload, athlete and attendance reports (PDF, CSV, print)"
+                onPress={() => router.push('/coach/reports' as any)}
+              />
+              <MenuRow
                 icon="download-outline"
                 title="Team data"
                 subtitle="Export athlete session report"
                 onPress={() => setSection('team')}
               />
+              <MenuRow
+                icon="backup-restore"
+                title="Backup & restore"
+                subtitle="Save your teams to a file, or put back deleted records"
+                onPress={() => router.push('/coach/backup' as any)}
+              />
             </MenuGroup>
+
+            {debugAdmin ? (
+              <MenuGroup label="Developer">
+                <MenuRow
+                  icon="watch-variant"
+                  title="Watch recordings"
+                  subtitle="Test recordings sent from debug watches"
+                  onPress={() => router.push('/coach/watch-recordings' as any)}
+                />
+              </MenuGroup>
+            ) : null}
 
             <AppearanceSelector />
 

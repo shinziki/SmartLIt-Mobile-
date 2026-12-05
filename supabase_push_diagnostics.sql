@@ -56,3 +56,22 @@ FROM public.tbl_push_tokens WHERE athlete_id IS NOT NULL;
 --    names each token's project ("@account/mobile"); delete those of the old account.
 --    The phone registers again with the new build the next time the app opens.
 --      DELETE FROM public.tbl_push_tokens WHERE token = 'ExponentPushToken[...]';
+
+-- 7. Is the "your session is starting" job installed and running? (supabase_session_start_push.sql)
+--    Expect one job 'sa-session-start-push' and recent runs with status 'succeeded'.
+--    No job -> run supabase_session_start_push.sql. Runs 'failed' -> see return_message.
+SELECT jobname, schedule, active FROM cron.job WHERE jobname = 'sa-session-start-push';
+SELECT status, left(return_message, 200) AS message, start_time
+FROM cron.job_run_details
+WHERE jobid = (SELECT jobid FROM cron.job WHERE jobname = 'sa-session-start-push')
+ORDER BY start_time DESC
+LIMIT 10;
+
+-- 8. Start-time pushes sent per session (soon / start / nudge). Nothing for today's sessions
+--    while the job runs -> the session times didn't parse (check SA_TZ and the stored times).
+SELECT session_id, kind, sent_at FROM public.tbl_session_start_pushes ORDER BY sent_at DESC LIMIT 20;
+
+-- 9. Coach live alerts: is the trigger installed? (expect trg_notify_coach_progress)
+SELECT tgname, tgenabled
+FROM pg_trigger
+WHERE tgrelid = 'public.tbl_session_progress'::regclass AND NOT tgisinternal;

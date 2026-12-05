@@ -3,6 +3,8 @@
 -- Run this script in your Supabase SQL Editor (Dashboard -> SQL Editor -> New query).
 -- Run supabase_push_notifications.sql and supabase_session_progress.sql first.
 -- Safe to run more than once.
+-- TEAMS: after running this file, run supabase_teams_push.sql again (it keeps these
+-- pushes inside one team).
 --
 -- The phone also sets its own alarm at the start time for sessions the athlete checked in
 -- to, but Android can delay it, and many phones delete an app's alarms when the app is
@@ -10,7 +12,8 @@
 -- just started (pg_cron, runs on the server):
 --
 --   10 minutes before    to athletes who have NOT checked in yet: "starts in 10 minutes"
---   at the start time    to athletes who have NOT checked in yet (they have no phone alarm)
+--   at the start time    to athletes who have NOT checked in yet (they have no phone alarm),
+--                        and for an at-home session to everyone (no coach or team there)
 --   3 minutes later      to every athlete who still hasn't started the session
 --
 -- Athletes who declined / were marked absent, or already started (have a live progress
@@ -109,7 +112,7 @@ BEGIN
                'sound', 'default',
                'priority', 'high',
                'channelId', 'session-alerts',
-               'data', jsonb_build_object('type', 'session_start', 'sessionId', s.id::text)
+               'data', jsonb_build_object('type', 'session_start', 'sessionId', s.id::text, 'kind', kind)
              ))
       FROM (
         SELECT pt.token, row_number() OVER (ORDER BY pt.token) AS chunk  -- one phone per request: Expo rejects a request mixing tokens of different Expo projects
@@ -124,8 +127,13 @@ BEGIN
           AND NOT EXISTS (
             SELECT 1 FROM public.tbl_session_progress p
             WHERE p.session_id = s.id AND p.athlete_id = pt.athlete_id)
-          -- before / at the start only those not checked in (the others' phones ring themselves)
-          AND (kind = 'nudge' OR NOT EXISTS (
+          -- before / at the start only those not checked in (the others' phones ring themselves),
+          -- except the start of an at-home session: nobody else is there to say it's time, and
+          -- the phone's own alarm is often dropped (app swiped away, battery saver). When it was,
+          -- a checked-in athlete at home heard nothing (QA 2026-12-03)
+          AND (kind = 'nudge'
+               OR (kind = 'start' AND s.location_type = 'at_home')
+               OR NOT EXISTS (
             SELECT 1 FROM public.tbl_session_attendees a
             WHERE a.session_id = s.id AND a.athlete_id = pt.athlete_id))
       ) t

@@ -6,6 +6,8 @@ import { useReducedMotion } from 'react-native-reanimated';
 import { registerCoachPushNotifications, startCoachLiveAlerts } from '@/lib/coachLive';
 import { consentUserId, hasConsented, whenConsented } from '@/lib/privacyConsent';
 import { listenForNotificationTaps } from '@/lib/pushNotifications';
+import { listMyTeams } from '@/lib/coachTeams';
+import AthleteDetailModal from '@/components/coach/AthleteDetailModal';
 
 const CoachNavBar = createNavigationBar([
   { name: 'home', label: 'Home', icon: 'home-outline', activeIcon: 'home' },
@@ -43,6 +45,13 @@ export default function CoachLayout() {
         if (cancelled) return;
         registerCoachPushNotifications().catch(() => undefined);
         stopAlerts = startCoachLiveAlerts();
+        // A coach without a team yet starts by creating one (athletes need its code).
+        // Offline: listMyTeams throws and the coach stays where they are.
+        listMyTeams({ force: true })
+          .then((teams) => {
+            if (!cancelled && teams.length === 0) router.replace('/coach/teams' as any);
+          })
+          .catch(() => undefined);
       });
     });
     return () => {
@@ -56,6 +65,7 @@ export default function CoachLayout() {
   // Back follows the order screens were opened (e.g. Athletes -> athlete detail -> back
   // returns to Athletes), instead of always jumping to the first tab
   return (
+    <>
     <Tabs
       backBehavior="history"
       tabBar={(props) => <CoachNavBar {...props} />}
@@ -89,7 +99,15 @@ export default function CoachLayout() {
         }}
       />
     <Tabs.Screen name="athlete-detail" options={{ href: null }} />
+    <Tabs.Screen name="live-athlete" options={{ href: null, tabBarStyle: { display: 'none' } }} />
+    <Tabs.Screen name="teams" options={{ href: null }} />
+    <Tabs.Screen name="reports" options={{ href: null }} />
+    <Tabs.Screen name="backup" options={{ href: null }} />
+    <Tabs.Screen name="watch-recordings" options={{ href: null }} />
     <Tabs.Screen name="privacy-consent" options={{ href: null, tabBarStyle: { display: 'none' } }} />
     </Tabs>
+    {/* An athlete's full details, centred over a dark backdrop (openAthleteDetail) */}
+    <AthleteDetailModal />
+    </>
   );
 }

@@ -7,6 +7,7 @@ import { supabase } from '@/lib/supabase';
 import { lookupActiveDeviceLink } from '@/lib/deviceLink';
 import { hasConsented } from '@/lib/privacyConsent';
 import { consumeNotificationRoute } from '@/lib/pushNotifications';
+import { getMyAthleteTeam } from '@/lib/teams';
 
 export default function DeviceCheckScreen() {
   const theme = useTheme();
@@ -38,7 +39,16 @@ export default function DeviceCheckScreen() {
         }
         if (cancelled) return;
 
-        // 3. Query Supabase for active smartwatch link
+        // 3. On a team? Coaches only see their own teams' athletes, so an athlete without
+        //    one enters a team code first. Offline (couldn't check): carry on as usual.
+        const { checked, team } = await getMyAthleteTeam();
+        if (cancelled) return;
+        if (checked && !team) {
+          router.replace('/athlete/join-team' as any);
+          return;
+        }
+
+        // 4. Query Supabase for active smartwatch link
         const { link, failed } = await lookupActiveDeviceLink(user.id);
 
         if (cancelled) return;

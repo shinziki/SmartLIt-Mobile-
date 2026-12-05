@@ -3,6 +3,8 @@
 -- Run this script in your Supabase SQL Editor (Dashboard -> SQL Editor -> New query).
 -- Run supabase_push_notifications.sql and supabase_coach_live_monitoring.sql first.
 -- Safe to run more than once.
+-- TEAMS: after running this file, run supabase_teams_push.sql again (it keeps these
+-- pushes inside one team).
 --
 -- When an athlete's finished session reaches the server, the database recomputes that
 -- athlete's ACWR (same formula as Mobile/lib/workload.ts):

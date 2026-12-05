@@ -1,7 +1,9 @@
 import { getAthleteRealNames, realNameOr } from './athleteNames';
+import type { LiveDetail } from './liveDetail';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { getSavedCoachEmail } from './coachSession';
 import { findAccountByEmail } from './accountLookup';
+import { getActiveTeamId, subscribeActiveTeam } from './coachTeams';
 import { maskFullName } from './privacy';
 import { supabase } from './supabase';
 import { hrRecoveryOf } from './fatigue';
@@ -10,7 +12,6 @@ import { DrillCategory, MetricType, normalizeCategory } from '@/constants/regime
 
 // ─── Types ────────────────────────────────────────────────────
 
-export type SessionType = 'training' | 'sc' | 'scrimmage';
 export type LocationType = 'venue' | 'at_home';
 
 export interface SessionDrill {
@@ -19,10 +20,12 @@ export interface SessionDrill {
   durationMinutes: number;
   category: DrillCategory;
   targetMetrics?: MetricType[];
-  /** Optional target (Strength / Jumping / Plyometrics): sets × reps, rest between sets. See drillTargets.ts */
+  /** Optional target (any drill type): sets × reps, rest between sets. See drillTargets.ts */
   sets?: number;
   reps?: number;
   restSeconds?: number;
+  /** Rest after this drill, before the next one (seconds). See drillTargets.ts */
+  restAfterSeconds?: number;
 }
 
 /** Sessions saved with an old drill type load as the current type it maps to. */
@@ -47,7 +50,6 @@ export interface AcceptedAthlete {
 export interface DbSession {
   id: string | number;
   title: string;
-  sessionType: SessionType;
   date: string; // YYYY-MM-DD
   startTime: string; // e.g. "4:00 PM"
   endTime: string; // e.g. "6:00 PM"
@@ -60,13 +62,14 @@ export interface DbSession {
   totalDurationMinutes: number;
   coachId?: number | null;
   coachName?: string | null;
+  /** The team the session is for (null: older session from before teams) */
+  teamId?: number | null;
   acceptedAthletes: AcceptedAthlete[];
   createdAt?: string;
 }
 
 export interface CreateSessionInput {
   title: string;
-  sessionType: SessionType;
   date: Date;
   startTime: Date | null;
   endTime: Date | null;
@@ -79,6 +82,8 @@ export interface CreateSessionInput {
   totalDurationMinutes: number;
   coachId?: number | null;
   coachName?: string | null;
+  /** Defaults to the coach's active team */
+  teamId?: number | null;
 }
 
 const STORAGE_KEY = '@smartathlete_sessions_v1';
@@ -92,13 +97,36 @@ function formatDbDate(d: Date): string {
   return `${year}-${month}-${day}`;
 }
 
+/**
+ * "4:00 PM", always with a plain space. toLocaleTimeString puts a narrow no-break space
+ * before AM/PM on newer phones, which some saved sessions turned into "4:00?PM".
+ */
 function formatDbTime(d: Date | null): string {
   if (!d) return 'TBD';
-  return d.toLocaleTimeString('en-US', {
-    hour: 'numeric',
-    minute: '2-digit',
-    hour12: true,
-  });
+  const h = d.getHours();
+  return `${h % 12 || 12}:${String(d.getMinutes()).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`;
+}
+
+/**
+ * Reads a stored session time: "4:00 PM", "4:00\u202FPM", "4:00?PM" (a narrow space that
+ * didn't survive saving), "4:00PM", "16:00" or "16:00:00". Null for "TBD" or unreadable text.
+ * Before, only "4:00 PM" was understood: a session saved as "4:00?PM" never ended, and
+ * stayed on the athlete's check-in screen over every newer session (pilot 2026-11-27).
+ */
+export function parseClockTime(text: string | null | undefined): { hours: number; minutes: number } | null {
+  if (!text) return null;
+  const clean = text
+    .replace(/[^0-9:apmAPM]+/g, ' ')
+    .trim()
+    .toUpperCase();
+  const m = /^(\d{1,2}):(\d{2})(?::\d{2})?\s*([AP])?\s*M?$/.exec(clean);
+  if (!m) return null;
+  let hours = Number(m[1]);
+  const minutes = Number(m[2]);
+  if (m[3] === 'P' && hours < 12) hours += 12;
+  if (m[3] === 'A' && hours === 12) hours = 0;
+  if (hours > 23 || minutes > 59) return null;
+  return { hours, minutes };
 }
 
 // ─── Local Storage Fallback Cache ─────────────────────────────
@@ -207,6 +235,12 @@ export interface SessionProgress {
    * didn't rise (supabase_jump_integrity.sql). Undefined before that SQL has run.
    */
   jumpsRejected?: number;
+  /**
+   * The athlete's live screen in numbers (drill time, its counts, totals, sets), for the
+   * coach's live athlete view (supabase_coach_live_view.sql). Undefined before that SQL has
+   * run, or from an older athlete app.
+   */
+  liveDetail?: LiveDetail | null;
 }
 
 export type SupervisionStatus = 'pending' | 'approved' | 'rejected';
@@ -281,6 +315,7 @@ async function upsertProgress(p: SessionProgress): Promise<{ ok: boolean; offlin
     row.live_paused = p.live.paused;
   }
   if (p.jumpsRejected !== undefined) row.jumps_rejected = p.jumpsRejected;
+  if (p.liveDetail !== undefined) row.live_detail = p.liveDetail;
   const send = (r: Record<string, unknown>) =>
     withTimeout(
       supabase.from('tbl_session_progress').upsert(r, { onConflict: 'session_id,athlete_id' }) as PromiseLike<any>
@@ -291,9 +326,13 @@ async function upsertProgress(p: SessionProgress): Promise<{ ok: boolean; offlin
     // live_*: supabase_coach_live_monitoring.sql)
     let current = row;
     let { error } = await send(current);
-    for (let i = 0; i < 5 && error; i++) {
+    for (let i = 0; i < 8 && error; i++) {
       const msg = error.message ?? '';
-      if (/jumps_rejected/.test(msg)) {
+      if (/live_detail/.test(msg)) {
+        // supabase_coach_live_view.sql not run yet (checked before live_* below)
+        const { live_detail: _d, ...rest } = current;
+        current = rest;
+      } else if (/jumps_rejected/.test(msg)) {
         // supabase_jump_integrity.sql not run yet
         const { jumps_rejected: _j, ...rest } = current;
         current = rest;
@@ -489,6 +528,7 @@ export async function getSessionProgress(
               },
         startedAt: r.started_at ?? null,
         jumpsRejected: r.jumps_rejected ?? undefined,
+        liveDetail: r.live_detail ?? undefined,
       };
       return [progressKey(p), p];
     })
@@ -557,8 +597,14 @@ export async function getSessionResults(
           : null,
       completedAt: r.completed_at,
     };
-    // Rows come oldest first, so the latest result per athlete wins
-    map.set(`${result.sessionId}:${result.athleteId}`, result);
+    // One result per athlete: a run stopped early and started again leaves two. The
+    // completed one wins, then the longer one, then the later one (rows come oldest first)
+    const key = `${result.sessionId}:${result.athleteId}`;
+    const prev = map.get(key);
+    const done = (x: AthleteSessionResult) => (x.endReason == null || x.endReason === 'completed' ? 1 : 0);
+    if (!prev || done(result) > done(prev) || (done(result) === done(prev) && result.totalSeconds >= prev.totalSeconds)) {
+      map.set(key, result);
+    }
   }
   return map;
 }
@@ -753,12 +799,16 @@ async function flushOnce(): Promise<{ synced: number; remaining: number }> {
         console.warn('[sessionService] Dropping unsyncable metrics:', res.error);
       }
     }
-    // Keep results queued while this upload was running (a session that just finished)
-    const handledMetrics = new Set(metrics.map(metricsKey));
+    // Keep results queued while this upload was running (a session that just finished, or
+    // a saved one updated with drills the watch sent late)
+    const handledMetrics = new Set(metrics.map((m) => `${metricsKey(m)}@${m.queuedAt}`));
     const newMetrics = (await readList<PendingMetrics>(PENDING_METRICS_KEY)).filter(
-      (m) => !handledMetrics.has(metricsKey(m))
+      (m) => !handledMetrics.has(`${metricsKey(m)}@${m.queuedAt}`)
     );
-    keptMetrics.push(...newMetrics);
+    const replaced = new Set(newMetrics.map(metricsKey));
+    const keptOlder = keptMetrics.filter((m) => !replaced.has(metricsKey(m)));
+    keptMetrics.length = 0;
+    keptMetrics.push(...keptOlder, ...newMetrics);
     await writeList(PENDING_METRICS_KEY, keptMetrics);
 
     // Progress last, so a "completed" status lands after its metrics
@@ -810,24 +860,12 @@ export function isSessionEnded(
   now: Date = new Date()
 ): boolean {
   const dateMatch = /^(\d{4})-(\d{2})-(\d{2})/.exec(session.date || '');
-  const timeMatch = /^\s*(\d{1,2}):(\d{2})\s*(AM|PM)?\s*$/i.exec(session.endTime || '');
-  if (!dateMatch || !timeMatch) return false;
-
-  let hours = Number(timeMatch[1]);
-  const minutes = Number(timeMatch[2]);
-  const meridiem = timeMatch[3]?.toUpperCase();
-  if (meridiem === 'PM' && hours < 12) hours += 12;
-  if (meridiem === 'AM' && hours === 12) hours = 0;
-
-  const end = new Date(
-    Number(dateMatch[1]),
-    Number(dateMatch[2]) - 1,
-    Number(dateMatch[3]),
-    hours,
-    minutes,
-    0,
-    0
-  );
+  if (!dateMatch) return false;
+  const time = parseClockTime(session.endTime);
+  // No readable end time ("TBD"): over once its day is over, not never
+  const end = time
+    ? new Date(Number(dateMatch[1]), Number(dateMatch[2]) - 1, Number(dateMatch[3]), time.hours, time.minutes, 0, 0)
+    : new Date(Number(dateMatch[1]), Number(dateMatch[2]) - 1, Number(dateMatch[3]) + 1, 0, 0, 0, 0);
   return now.getTime() >= end.getTime();
 }
 
@@ -836,19 +874,14 @@ export const CHECK_IN_WINDOW_MINUTES = 15;
 
 function parseSessionDateTime(date: string, time: string): Date | null {
   const dateMatch = /^(\d{4})-(\d{2})-(\d{2})/.exec(date || '');
-  const timeMatch = /^\s*(\d{1,2}):(\d{2})\s*(AM|PM)?\s*$/i.exec(time || '');
-  if (!dateMatch || !timeMatch) return null;
-  let hours = Number(timeMatch[1]);
-  const meridiem = timeMatch[3]?.toUpperCase();
-  if (meridiem === 'PM' && hours < 12) hours += 12;
-  if (meridiem === 'AM' && hours === 12) hours = 0;
-  return new Date(
-    Number(dateMatch[1]),
-    Number(dateMatch[2]) - 1,
-    Number(dateMatch[3]),
-    hours,
-    Number(timeMatch[2])
-  );
+  const t = parseClockTime(time);
+  if (!dateMatch || !t) return null;
+  return new Date(Number(dateMatch[1]), Number(dateMatch[2]) - 1, Number(dateMatch[3]), t.hours, t.minutes);
+}
+
+/** When the session is scheduled to end (null without a readable date / end time). */
+export function getSessionEndsAt(session: Pick<DbSession, 'date' | 'endTime'> | null | undefined): Date | null {
+  return session ? parseSessionDateTime(session.date, session.endTime) : null;
 }
 
 export type CheckInPhase = 'not_open' | 'open' | 'late' | 'ended';
@@ -907,10 +940,10 @@ export async function createSession(input: CreateSessionInput): Promise<DbSessio
   const dateStr = formatDbDate(input.date);
   const startTimeStr = formatDbTime(input.startTime);
   const endTimeStr = formatDbTime(input.endTime);
+  const teamId = input.teamId ?? (await getActiveTeamId());
 
   const newSessionRecord = {
     title: input.title.trim(),
-    session_type: input.sessionType,
     date: dateStr,
     start_time: startTimeStr,
     end_time: endTimeStr,
@@ -923,6 +956,8 @@ export async function createSession(input: CreateSessionInput): Promise<DbSessio
     total_duration_minutes: input.totalDurationMinutes,
     coach_id: input.coachId ?? null,
     coach_name: input.coachName ? maskFullName(input.coachName) : null,
+    // Required by the database rules: a session belongs to one of the coach's teams
+    team_id: teamId,
   };
 
   try {
@@ -936,7 +971,6 @@ export async function createSession(input: CreateSessionInput): Promise<DbSessio
       const created: DbSession = {
         id: data.id,
         title: data.title,
-        sessionType: data.session_type as SessionType,
         date: data.date,
         startTime: data.start_time,
         endTime: data.end_time,
@@ -949,6 +983,7 @@ export async function createSession(input: CreateSessionInput): Promise<DbSessio
         totalDurationMinutes: data.total_duration_minutes || 0,
         coachId: data.coach_id,
         coachName: data.coach_name,
+        teamId: data.team_id ?? null,
         acceptedAthletes: [],
         createdAt: data.created_at,
       };
@@ -966,7 +1001,6 @@ export async function createSession(input: CreateSessionInput): Promise<DbSessio
   const fallbackSession: DbSession = {
     id: `local-${Date.now()}`,
     title: input.title.trim(),
-    sessionType: input.sessionType,
     date: dateStr,
     startTime: startTimeStr,
     endTime: endTimeStr,
@@ -979,6 +1013,7 @@ export async function createSession(input: CreateSessionInput): Promise<DbSessio
     totalDurationMinutes: input.totalDurationMinutes,
     coachId: input.coachId ?? null,
     coachName: input.coachName ?? 'Coach',
+    teamId,
     acceptedAthletes: [],
     createdAt: new Date().toISOString(),
   };
@@ -999,7 +1034,6 @@ export async function updateSession(
   invalidateSessionsCache();
   const changes = {
     title: input.title.trim(),
-    session_type: input.sessionType,
     date: formatDbDate(input.date),
     start_time: formatDbTime(input.startTime),
     end_time: formatDbTime(input.endTime),
@@ -1027,7 +1061,6 @@ export async function updateSession(
     ...(existing as DbSession),
     id: sessionId,
     title: changes.title,
-    sessionType: input.sessionType,
     date: changes.date,
     startTime: changes.start_time,
     endTime: changes.end_time,
@@ -1060,6 +1093,9 @@ export function invalidateSessionsCache(): void {
   sessionsInFlight = null;
 }
 
+// Another team chosen: the cached list belongs to the previous one
+subscribeActiveTeam(invalidateSessionsCache);
+
 /**
  * Fetches all upcoming sessions (including accepted attendees roster with athlete IDs).
  * Pass `force` for pull-to-refresh to skip the short-lived cache.
@@ -1085,9 +1121,15 @@ export function getUpcomingSessions(options: { force?: boolean } = {}): Promise<
 }
 
 async function fetchSessions(): Promise<DbSession[]> {
+  // Coaches see one team at a time (athletes never set one: the database already limits
+  // them to their own team). Older sessions from before teams have none and show for
+  // every team of the coach who made them.
+  const teamId = await getActiveTeamId();
   try {
+    let query = supabase.from('tbl_sessions').select('*');
+    if (teamId != null) query = query.or(`team_id.eq.${teamId},team_id.is.null`);
     const { data: sessionRows, error } = await withTimeout(
-      supabase.from('tbl_sessions').select('*').order('date', { ascending: false }) as PromiseLike<any>
+      query.order('date', { ascending: false }) as PromiseLike<any>
     );
 
     if (!error && sessionRows && sessionRows.length > 0) {
@@ -1134,7 +1176,6 @@ async function fetchSessions(): Promise<DbSession[]> {
       const parsedSessions: DbSession[] = sessionRows.map((data: any) => ({
         id: data.id,
         title: data.title,
-        sessionType: data.session_type as SessionType,
         date: data.date,
         startTime: data.start_time,
         endTime: data.end_time,
@@ -1147,6 +1188,7 @@ async function fetchSessions(): Promise<DbSession[]> {
         totalDurationMinutes: data.total_duration_minutes || 0,
         coachId: data.coach_id,
         coachName: data.coach_name,
+        teamId: data.team_id ?? null,
         acceptedAthletes: attendeesBySession[data.id] || [],
         createdAt: data.created_at,
       }));
@@ -1159,8 +1201,9 @@ async function fetchSessions(): Promise<DbSession[]> {
     console.warn('[sessionService] Supabase fetch failed, checking local storage:', err);
   }
 
-  // Fallback to local storage
-  return getLocalSessions();
+  // Fallback to local storage (the last sessions seen, possibly of another team)
+  const local = await getLocalSessions();
+  return teamId == null ? local : local.filter((s) => s.teamId == null || Number(s.teamId) === teamId);
 }
 
 // ─── Sessions the athlete already finished ───────────────────
@@ -1285,12 +1328,18 @@ export async function acceptSession(
       );
 
       if (!error) {
-        // Refetch sessions to get updated state
-        const updatedSessions = await getUpcomingSessions();
-        const updated = updatedSessions.find((s) => s.id === sessionId) || null;
+        // Refetch sessions to get updated state (the caller fills it in if this comes back empty)
+        const updatedSessions = await getUpcomingSessions().catch(() => [] as DbSession[]);
+        const updated = updatedSessions.find((s) => String(s.id) === String(sessionId)) || null;
         return { success: true, session: updated };
       }
-      if (isNetworkError(error)) pending = true;
+      if (isNetworkError(error)) {
+        pending = true;
+      } else {
+        // The database refused it: say so, instead of "checking in" on this phone only
+        console.warn('[sessionService] Check-in refused:', error);
+        return { success: false, session: null, message: error.message || 'The check-in could not be saved.' };
+      }
     } catch (err) {
       console.warn('[sessionService] Supabase attendee upsert failed, queuing offline:', err);
       pending = true;
@@ -1665,18 +1714,17 @@ async function insertSessionMetrics(
       resolvedAthleteId = athlete?.id;
     }
 
-    let validSessionId: number | null = /^\d+$/.test(String(summary.sessionId))
+    // A run that wasn't tied to a scheduled session stays unattached. It used to be put on
+    // whichever session was next when it uploaded, so an athlete who never checked in to
+    // that session showed as having completed it (pilot 2026-11-29).
+    const validSessionId: number | null = /^\d+$/.test(String(summary.sessionId))
       ? Number(summary.sessionId)
       : null;
-    if (validSessionId === null) {
-      const latest = await getLatestUpcomingSession();
-      if (latest && /^\d+$/.test(String(latest.id))) {
-        validSessionId = Number(latest.id);
-      }
-    }
 
     // Already there? (an earlier upload got through but its answer was lost on a weak
-    // connection): don't save the same run twice
+    // connection, or drills the watch stored arrived after the session was saved): update
+    // that row instead of saving the same run twice
+    let existingId: number | null = null;
     if (resolvedAthleteId && summary.completedAt) {
       const { data: existing, error: lookupError } = await supabase
         .from('tbl_session_metrics')
@@ -1687,7 +1735,7 @@ async function insertSessionMetrics(
       if (lookupError && isNetworkError(lookupError.message)) {
         return { success: false, error: lookupError.message };
       }
-      if (existing && existing.length > 0) return { success: true };
+      if (existing && existing.length > 0) existingId = Number(existing[0].id);
     }
 
     const row: Record<string, unknown> = {
@@ -1722,13 +1770,17 @@ async function insertSessionMetrics(
       orientation: summary.orientationSecs ?? null,
     };
     const optionalCount = Object.keys(optional).length;
-    let { error } = await supabase.from('tbl_session_metrics').insert({ ...row, ...optional });
+    const write = (values: Record<string, unknown>) =>
+      existingId != null
+        ? supabase.from('tbl_session_metrics').update(values).eq('id', existingId)
+        : supabase.from('tbl_session_metrics').insert(values);
+    let { error } = await write({ ...row, ...optional });
     for (let i = 0; error && i < optionalCount; i++) {
       const message = error.message ?? '';
       const missing = Object.keys(optional).find((k) => message.includes(k));
       if (!missing) break;
       delete optional[missing];
-      ({ error } = await supabase.from('tbl_session_metrics').insert({ ...row, ...optional }));
+      ({ error } = await write({ ...row, ...optional }));
     }
 
     if (error) {

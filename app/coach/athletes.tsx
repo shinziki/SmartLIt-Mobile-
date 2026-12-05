@@ -5,6 +5,7 @@ import { ActivityIndicator, Searchbar, useTheme } from 'react-native-paper';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useFocusEffect, useIsFocused } from '@react-navigation/native';
 import { useRouter } from 'expo-router';
+import { Image } from 'expo-image';
 
 import PhotoRequestsCard from '@/components/coach/PhotoRequestsCard';
 import { LiveStatusPill, ReadinessPill } from '@/components/coach/readiness';
@@ -12,8 +13,12 @@ import { Banner, EmptyState, FilterChip, Initials, ListGroup, ListRow, ScreenHea
 import { Reveal, RevealScope } from '@/components/ui/Reveal';
 import { signOutOnThisPhone } from '@/lib/authRole';
 import { clearCoachLogin } from '@/lib/coachSession';
+import TeamSwitcher from '@/components/coach/TeamSwitcher';
+import { openAthleteDetail } from '@/lib/athleteDetailModal';
+import { useActiveTeamChange, useLatestRequest } from '@/lib/coachTeams';
 import { subscribeCoachLive } from '@/lib/coachLive';
 import { getLiveProgressByAthlete, SessionProgress } from '@/lib/sessionService';
+import { getAthletePhotoUrls } from '@/lib/profilePhoto';
 import { AthleteSummary, getTeamOverview } from '@/lib/coachService';
 import { getRealNameProblem, isMaskedName, REAL_NAME_PROBLEM_TEXT, RealNameProblem } from '@/lib/athleteNames';
 
@@ -57,25 +62,42 @@ export default function CoachAthletesScreen() {
 
   // Reloads the profile picture requests along with the list
   const [photoRefresh, setPhotoRefresh] = useState(0);
+  // Athletes' profile pictures, by athlete id
+  const [photos, setPhotos] = useState<Map<number, string>>(new Map());
 
   // Full names couldn't be loaded (shown above the list with how to fix it)
   const [nameProblem, setNameProblem] = useState<RealNameProblem | null>(null);
 
+  const beginRequest = useLatestRequest();
   const load = useCallback(async () => {
+    const isLatest = beginRequest();
     setPhotoRefresh((n) => n + 1);
+    // Also after the coach approves a new picture (pull to refresh / back on this tab)
+    getAthletePhotoUrls().then(setPhotos).catch(() => undefined);
     try {
       const overview = await getTeamOverview();
+      if (!isLatest()) return;
       setAthletes(overview.athletes);
       setNameProblem(overview.athletes.some((a) => isMaskedName(a.fullName)) ? getRealNameProblem() : null);
       setError(null);
     } catch (err: any) {
       console.warn('Error loading athletes:', err);
-      setError(err?.message ?? 'Failed to load athletes');
+      if (isLatest()) setError(err?.message ?? 'Failed to load athletes');
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (isLatest()) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
-  }, []);
+  }, [beginRequest]);
+
+  // Another team picked (on any coach screen): its roster replaces this one at once
+  useActiveTeamChange(() => {
+    setAthletes([]);
+    setError(null);
+    setLoading(true);
+    load();
+  });
 
   useFocusEffect(
     useCallback(() => {
@@ -124,18 +146,23 @@ export default function CoachAthletesScreen() {
         <ListRow
           title={`${item.jerseyNumber ? `#${item.jerseyNumber}  ` : ''}${item.fullName}`}
           subtitle={details.join(' · ')}
-          left={<Initials name={item.fullName} tone={item.readiness === 'watch' ? 'bad' : 'primary'} />}
+          left={
+            photos.get(item.id) ? (
+              <Image source={{ uri: photos.get(item.id) }} style={styles.avatar} contentFit="cover" transition={150} />
+            ) : (
+              <Initials name={item.fullName} tone={item.readiness === 'watch' ? 'bad' : 'primary'} />
+            )
+          }
           right={
             <View style={{ alignItems: 'flex-end', gap: 4 }}>
               <ReadinessPill status={item.readiness} />
-              {progress && <LiveStatusPill progress={progress} />}
+              {progress && (
+                <LiveStatusPill progress={progress} />
+              )}
             </View>
           }
           onPress={() =>
-            router.push({
-              pathname: '/coach/athlete-detail',
-              params: { id: String(item.id), name: item.fullName, jersey: item.jerseyNumber ?? '' },
-            } as any)
+            openAthleteDetail({ id: item.id, name: item.fullName, jersey: item.jerseyNumber, photo: photos.get(item.id) })
           }
           chevron={false}
         />
@@ -147,7 +174,12 @@ export default function CoachAthletesScreen() {
   return (
     <SafeAreaView edges={['top']} style={[styles.safeArea, { backgroundColor: theme.colors.background }]}>
       <View style={styles.container}>
-        <ScreenHeader title="Athletes" subtitle={loading ? undefined : `${athletes.length} on your team`} style={{ paddingHorizontal: 0 }} />
+        <ScreenHeader
+          title="Athletes"
+          subtitle={loading ? undefined : `${athletes.length} on this team`}
+          right={<TeamSwitcher />}
+          style={{ paddingHorizontal: 0 }}
+        />
 
         <Searchbar
           placeholder="Search name or #number"
@@ -204,7 +236,10 @@ export default function CoachAthletesScreen() {
                     style={{ marginBottom: 12 }}
                   />
                 )}
-                <PhotoRequestsCard refreshKey={photoRefresh} />
+                <PhotoRequestsCard
+                  refreshKey={photoRefresh}
+                  onReviewed={() => getAthletePhotoUrls().then(setPhotos).catch(() => undefined)}
+                />
               </>
             }
             refreshControl={
@@ -250,5 +285,7 @@ const styles = StyleSheet.create({
   listView: { marginHorizontal: -16 },
   list: { gap: 8, paddingBottom: 24, paddingHorizontal: 16, flexGrow: 1 },
   rowCard: {},
+  // Same size as Initials
+  avatar: { width: 40, height: 40, borderRadius: 20 },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingTop: 60 },
 });

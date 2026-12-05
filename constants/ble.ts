@@ -33,6 +33,10 @@ export const LIVE_TELEMETRY_CHAR_UUID = '0000FFB5-0000-1000-8000-00805F9B34FB';
 // Readable characteristic: the watch's permanent ID (its BLE address can rotate)
 export const WATCH_ID_CHAR_UUID = '0000FFB6-0000-1000-8000-00805F9B34FB';
 
+// Read + Write characteristic, DEBUG watch builds only: the watch's test recordings
+// (lib/watchDiagnostics.ts; Watch DiagnosticExport). Absent from release watch builds.
+export const DIAG_CHAR_UUID = '0000FFB7-0000-1000-8000-00805F9B34FB';
+
 // ─── Configuration Constants ───────────────────────────────────
 export const SCAN_TIMEOUT_MS = 15_000;
 export const CONNECTION_TIMEOUT_MS = 10_000;
@@ -63,5 +67,7 @@ export const PING_CMD = 'PING';
 /** Sent to the watch when the athlete nears/leaves the venue boundary. */
 export const GEOFENCE_WARN_CMD = 'GEOFENCE_WARN';
 export const PONG_RESP = 'PONG';
-export const PING_TIMEOUT_MS = 3_500;
+// A watch busy streaming (or just woken) took longer than 3.5 s to answer: pings failed
+// most of the time (pilot 2026-11-27)
+export const PING_TIMEOUT_MS = 8_000;
 

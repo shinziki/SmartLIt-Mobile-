@@ -1,7 +1,5 @@
-import { findAccountByEmail, loginEmailForUsername, signInWithAccountPassword } from '@/lib/accountLookup';
+import { signInAccount } from '@/lib/accountLookup';
 import { saveSignedInRole } from '@/lib/authRole';
-import { hashPassword, verifyPassword } from '@/lib/privacy';
-import { supabase } from '@/lib/supabase';
 import { useRouter } from 'expo-router';
 import { useState } from 'react';
 import {
@@ -46,72 +44,11 @@ export default function AthleteSignInScreen() {
     setError('');
 
     try {
-      const isEmail = input.includes('@');
-
-      // 1. Look up athlete in tbl_athletes ('*' works before and after the privacy migration)
-      const { data: athleteData, error: lookupError } = isEmail
-        ? await findAccountByEmail('tbl_athletes', input, '*')
-        : await supabase.from('tbl_athletes').select('*').ilike('username', input).maybeSingle();
-
-      if (lookupError) {
-        console.error('Supabase lookup error:', lookupError.message);
-      }
-
-      // Couldn't check (slow / no connection): that's not "no account", say so
-      if (!athleteData && lookupError) {
-        setError(
-          "Couldn't reach the server to check your account. Check your internet connection and try again."
-        );
-        setSnackbarVisible(true);
-        setLoading(false);
-        return;
-      }
-
-      if (!athleteData) {
-        setError('No athlete account found with that username or email.');
-        setSnackbarVisible(true);
-        setLoading(false);
-        return;
-      }
-
-      // 2. Validate against the password hash in tbl_athletes
-      const check = verifyPassword(password, athleteData.password);
-      if (!check.ok) {
-        setError('Invalid username or password.');
-        setSnackbarVisible(true);
-        setLoading(false);
-        return;
-      }
-      if (check.needsUpgrade) {
-        // Older row still holding a plain-text password: store it hashed from now on
-        const passwordHash = hashPassword(password);
-        await supabase
-          .from('tbl_athletes')
-          .update({ password: passwordHash, confirmPassword: passwordHash })
-          .eq('id', athleteData.id);
-      }
-
-      // 3. Sign in with Supabase Auth (the table only has a masked email). Athlete screens
-      // need an Auth session, so stop here with a reason instead of bouncing to the start.
-      const loginEmail = isEmail
-        ? input
-        : await loginEmailForUsername(input, 'athlete', athleteData.email);
-      if (!loginEmail) {
-        setError('Could not sign in with your username. Please sign in with your email address instead.');
-        setSnackbarVisible(true);
-        setLoading(false);
-        return;
-      }
-
-      const signInError = await signInWithAccountPassword('athlete', input, loginEmail, password);
-
-      if (signInError) {
-        console.warn('Supabase Auth error:', signInError.message);
-        setError(
-          /invalid login credentials/i.test(signInError.message)
-            ? 'Your sign-in password does not match. If you recently reset it, use "Forgot password" again or contact your coach.'
-            : signInError.message
-        );
+      // Signs in first and only then reads the account's own row: the account tables
+      // don't answer signed-out users (supabase_teams_lockdown.sql)
+      const result = await signInAccount('athlete', input, password);
+      if (!result.ok) {
+        setError(result.message);
         setSnackbarVisible(true);
         setLoading(false);
         return;

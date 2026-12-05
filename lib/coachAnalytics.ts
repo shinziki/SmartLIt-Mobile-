@@ -1,6 +1,7 @@
 import { getAthleteRealNames } from './athleteNames';
 import { computeFatigue, FatigueResult, FatigueSession, hrRecoveryOf } from './fatigue';
 import { supabase } from './supabase';
+import { getActiveTeamId } from './coachTeams';
 
 /**
  * Coach analytics (same features as the web Analytics page, Web/src/coach/Analytics.jsx):
@@ -60,19 +61,26 @@ export interface AnalyticsRaw {
 
 const sum = <T,>(xs: T[], f: (x: T) => number) => xs.reduce((s, x) => s + (f(x) || 0), 0);
 
-async function selectAthletes() {
+/** The athletes of the team the coach is looking at (one team at a time). */
+async function selectAthletes(teamId: number | null) {
+  if (teamId == null) return { data: [] as any[], error: null };
   const base = 'id, firstName, lastName, username';
-  const withTeam = await supabase.from('tbl_athletes').select(`${base}, team`);
+  const withTeam = await supabase.from('tbl_athletes').select(`${base}, team`).eq('team_id', teamId);
   if (!withTeam.error) return withTeam;
-  return supabase.from('tbl_athletes').select(base); // before supabase_athlete_profile.sql
+  return supabase.from('tbl_athletes').select(base).eq('team_id', teamId); // before supabase_athlete_profile.sql
 }
 
 export async function loadAnalyticsData(): Promise<AnalyticsRaw> {
+  const teamId = await getActiveTeamId();
   const [a, m, s, realNames] = await Promise.all([
-    selectAthletes(),
+    selectAthletes(teamId),
     // '*' so the movement columns come along once supabase_movement_metrics.sql has run
     supabase.from('tbl_session_metrics').select('*').order('completed_at', { ascending: false }),
-    supabase.from('tbl_sessions').select('id, title, date').order('date', { ascending: false }),
+    supabase
+      .from('tbl_sessions')
+      .select('id, title, date')
+      .or(`team_id.eq.${teamId ?? -1},team_id.is.null`)
+      .order('date', { ascending: false }),
     getAthleteRealNames(),
   ]);
   if (a.error) throw a.error;
@@ -93,7 +101,9 @@ export async function loadAnalyticsData(): Promise<AnalyticsRaw> {
   });
 
   const num = (v: unknown) => (v == null || v === '' ? null : Number(v));
-  const metrics: MetricRow[] = (m.data ?? []).map((r: any) => ({
+  // Only this team's athletes' sessions
+  const teamAthleteIds = new Set(athletes.map((x) => x.id));
+  const metrics: MetricRow[] = (m.data ?? []).filter((r: any) => teamAthleteIds.has(Number(r.athlete_id))).map((r: any) => ({
     id: Number(r.id),
     athleteId: Number(r.athlete_id),
     sessionId: r.session_id != null ? Number(r.session_id) : null,

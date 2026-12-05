@@ -91,10 +91,7 @@ const randomMinutes = ([lo, hi]: readonly [number, number]) => (lo + Math.random
  */
 export async function authenticateOwner(promptMessage: string): Promise<VerifyResult> {
   const res = await requestFaceCheck(promptMessage);
-  if (res.ok) {
-    lastFacePassAt = Date.now();
-    return { ok: true };
-  }
+  if (res.ok) return { ok: true };
   return { ok: false, reason: res.reason, message: res.message };
 }
 
@@ -137,27 +134,11 @@ export async function checkPhoneNearWatch(watchNodeId?: string): Promise<VerifyR
 export async function verifyWearer(opts: {
   watchNodeId?: string;
   promptMessage?: string;
-  /**
-   * At Start: a face check passed a few minutes ago (e.g. before a Bluetooth error made
-   * the athlete press Start again) still counts, so only the watch part is retried.
-   * Never used after the watch was taken off: that always needs a fresh face check.
-   */
-  reuseRecentFace?: boolean;
 }): Promise<VerifyResult> {
   const near = await checkPhoneNearWatch(opts.watchNodeId);
   if (!near.ok) return near;
-  if (opts.reuseRecentFace && lastFacePassAt && Date.now() - lastFacePassAt < RECENT_FACE_MS) return { ok: true };
+  // Always a fresh face check (the unused "a recent pass still counts" shortcuts are gone)
   return authenticateOwner(opts.promptMessage ?? 'Verify it’s you wearing your watch');
-}
-
-/** When the last face check on this phone passed (this app run). */
-let lastFacePassAt = 0;
-const RECENT_FACE_MS = 10 * 60_000;
-
-/** Face check for Start: one that passed in the last few minutes counts (no second face check). */
-export async function authenticateOwnerOnce(promptMessage: string): Promise<VerifyResult> {
-  if (lastFacePassAt && Date.now() - lastFacePassAt < RECENT_FACE_MS) return { ok: true };
-  return authenticateOwner(promptMessage);
 }
 
 // ─── Verify once per session ─────────────────────────────────
@@ -209,7 +190,11 @@ export async function rememberVerifiedForSession(keyOrSession: string | null | S
   const session = typeof keyOrSession === 'string' || keyOrSession == null ? null : keyOrSession;
   const key = typeof keyOrSession === 'string' ? keyOrSession : sessionVerifyKey(session);
   if (!key) return;
-  const v: SessionVerified = { key, altKeys: altKeysOf(session), userId: (await currentUserId()) ?? '', at: Date.now() };
+  // Tied to the signed-in athlete: a pass that can't say whose it is isn't kept (Start then
+  // asks for the face check again rather than trusting it)
+  const userId = await currentUserId();
+  if (!userId) return;
+  const v: SessionVerified = { key, altKeys: altKeysOf(session), userId, at: Date.now() };
   try {
     await AsyncStorage.setItem(SESSION_VERIFIED_KEY, JSON.stringify(v));
   } catch {}
@@ -228,10 +213,12 @@ export async function wasVerifiedForSession(keyOrSession: string | null | Sessio
     if (!raw) return false;
     const v = JSON.parse(raw) as SessionVerified;
     const age = Date.now() - v.at;
-    if (age > SESSION_VERIFIED_MAX_MS) return false;
-    // Another athlete signed in on this phone since then doesn't inherit it
+    // A clock moved backwards (negative age) doesn't make an old pass count
+    if (!(age >= 0 && age <= SESSION_VERIFIED_MAX_MS)) return false;
+    // Only the athlete who passed: unknown on either side counts as "not verified", so
+    // another athlete signed in on this phone (or an old record without a login) never inherits it
     const userId = await currentUserId();
-    if (v.userId && userId && v.userId !== userId) return false;
+    if (!v.userId || !userId || v.userId !== userId) return false;
     const mine = [v.key, ...(v.altKeys ?? [])];
     const theirs = [key, ...altKeysOf(session)].filter((k): k is string => !!k);
     // Only a face check for this same session counts: a check for an earlier session
@@ -572,6 +559,7 @@ export const VERIFY_REASON_LABEL: Record<VerifyReason, string> = {
   no_face_in_photo: 'Profile picture has no clear face',
   needs_internet: 'Profile picture not prepared (offline)',
   camera_denied: 'Camera not allowed',
+  camera_unavailable: "Camera didn't start",
   cancelled: 'Face check cancelled',
   supervised: 'Watch taken off again: waiting for coach to confirm',
   coach_rejected: 'Coach said someone else was wearing the watch',

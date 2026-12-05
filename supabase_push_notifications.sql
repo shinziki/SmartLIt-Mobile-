@@ -2,6 +2,8 @@
 -- SmartAthlete: Push notifications for new sessions
 -- Run this script in your Supabase SQL Editor (Dashboard -> SQL Editor -> New query).
 -- Safe to run more than once.
+-- TEAMS: after running this file, run supabase_teams_push.sql again (it keeps these
+-- pushes inside one team).
 --
 -- Athletes' phones register an Expo push token here when they sign in. When a coach
 -- creates a session (mobile app or web dashboard), the database itself sends a push

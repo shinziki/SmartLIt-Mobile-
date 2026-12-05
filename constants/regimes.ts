@@ -9,26 +9,26 @@ export type DrillCategory =
   | 'Warm-up'
   | 'Running'
   | 'Strength'
-  | 'Jumping'
   | 'Plyometrics'
-  | 'Agility'
   | 'Cool-down';
 
 export const DRILL_CATEGORIES: DrillCategory[] = [
   'Warm-up',
   'Running',
   'Strength',
-  'Jumping',
   'Plyometrics',
-  'Agility',
   'Cool-down',
 ];
 
 /** Drill types used before the drills were simplified, for sessions saved back then. */
 const LEGACY_CATEGORIES: Record<string, DrillCategory> = {
-  Tactics: 'Agility',
+  // Agility was removed (2026-12-01)
+  Agility: 'Running',
+  Tactics: 'Running',
   Conditioning: 'Running',
   Scrimmage: 'Running',
+  // Jumping was removed (2026-11-30): its jumps are done as Plyometrics
+  Jumping: 'Plyometrics',
 };
 
 /** Maps any stored drill type (including old ones) to a current one. */
@@ -147,9 +147,7 @@ export const REGIME_DEFAULT_METRICS: Record<DrillCategory, MetricType[]> = {
   'Warm-up': ['steps', 'heartRate'],
   Running: ['distance', 'speed', 'heartRate'],
   Strength: ['reps', 'heartRate', 'playerLoad'],
-  Jumping: ['jumps', 'heartRate', 'playerLoad'],
   Plyometrics: ['jumps', 'heartRate', 'playerLoad'],
-  Agility: ['steps', 'distance', 'playerLoad'],
   'Cool-down': ['recovery', 'heartRate'],
 };
 
@@ -187,14 +185,6 @@ export const REGIME_GUIDES: Record<DrillCategory, RegimeGuide> = {
     badgeBg: '#FFEDD5',
     icon: 'arm-flex',
   },
-  Jumping: {
-    title: 'Jumping',
-    primaryReadingLabel: 'Jump Count',
-    targetGuidance: 'Leave the ground fully on every jump and land softly. Reset between jumps.',
-    badgeColor: '#6A1B9A',
-    badgeBg: '#E1BEE7',
-    icon: 'human-male-height',
-  },
   Plyometrics: {
     title: 'Plyometrics',
     primaryReadingLabel: 'Jumps & Ground Contact',
@@ -202,14 +192,6 @@ export const REGIME_GUIDES: Record<DrillCategory, RegimeGuide> = {
     badgeColor: '#BE185D',
     badgeBg: '#FCE7F3',
     icon: 'lightning-bolt',
-  },
-  Agility: {
-    title: 'Agility',
-    primaryReadingLabel: 'Slide Steps & Load',
-    targetGuidance: 'Stay low and push off sideways. Slide steps are counted from the wrist accelerometer.',
-    badgeColor: '#1565C0',
-    badgeBg: '#BBDEFB',
-    icon: 'arrow-left-right',
   },
   'Cool-down': {
     title: 'Cool-down & Recovery',

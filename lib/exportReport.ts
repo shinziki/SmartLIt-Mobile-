@@ -25,8 +25,9 @@ export interface ExportReport<Row> {
   summary?: { label: string; value: string }[];
   columns: ExportColumn<Row>[];
   rows: Row[];
-  /** File name without extension; a date stamp is added */
+  /** File name without extension; a date stamp is added unless exactFileName is set */
   fileName: string;
+  exactFileName?: boolean;
 }
 
 const csvCell = (v: unknown) => {
@@ -96,7 +97,7 @@ function buildHtml<Row>(report: ExportReport<Row>): string {
   .foot { margin-top: 12px; font-size: 9px; color: #94a3b8; }
 </style></head>
 <body>
-  <div class="brand">SmartLit</div>
+  <div class="brand">SmartLit · EVSU Ormoc</div>
   <h1>${htmlEscape(report.title)}</h1>
   ${(report.subtitle ?? []).map((l) => `<div class="sub">${htmlEscape(l)}</div>`).join('')}
   ${summary ? `<div class="stats">${summary}</div>` : ''}
@@ -150,7 +151,9 @@ export async function exportReport<Row>(report: ExportReport<Row>, format: Expor
     throw new Error('Sharing files is not available on this device.');
   }
 
-  const name = stampedName(report.fileName, format);
+  const name = report.exactFileName
+    ? `${report.fileName.replace(/[^A-Za-z0-9_-]+/g, '_')}.${format}`
+    : stampedName(report.fileName, format);
   const target = new File(Paths.cache, name);
   if (target.exists) target.delete();
 
@@ -178,6 +181,14 @@ export async function exportReport<Row>(report: ExportReport<Row>, format: Expor
     dialogTitle: report.title,
     UTI: 'com.adobe.pdf',
   });
+}
+
+/**
+ * Opens the system print dialog for the report (the web's "Print / PDF"): print it, or
+ * pick "Save as PDF" there.
+ */
+export async function printReport<Row>(report: ExportReport<Row>): Promise<void> {
+  await Print.printAsync({ html: buildHtml(report), orientation: Print.Orientation.landscape });
 }
 
 /** Asks PDF or CSV, then exports. Errors are shown to the user. */

@@ -1,10 +1,10 @@
-import * as Location from 'expo-location';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 import { ActivityIndicator, IconButton, Text, useTheme } from 'react-native-paper';
 import { WebView, WebViewMessageEvent } from 'react-native-webview';
 
 import { reverseGeocode } from '../lib/geocode';
+import { getPreciseLocation } from '../lib/preciseLocation';
 
 // ─── Types ────────────────────────────────────────────────────
 
@@ -169,6 +169,8 @@ export default function VenueMapPicker({
   const [initialCoords, setInitialCoords] = useState<VenueCoords | null>(coords);
   const [loadingLocation, setLoadingLocation] = useState(!coords);
   const [locatingUser, setLocatingUser] = useState(false);
+  // Accuracy (m) of the GPS fix the pin was last put on; null = placed by hand / unknown
+  const [fixAccuracy, setFixAccuracy] = useState<number | null>(null);
   const nameRequestRef = useRef(0);
 
   // Determine initial location on mount if not already provided
@@ -183,22 +185,25 @@ export default function VenueMapPicker({
 
     (async () => {
       try {
-        const { status } = await Location.requestForegroundPermissionsAsync();
-        if (status === 'granted' && !cancelled) {
-          const location = await Location.getCurrentPositionAsync({
-            accuracy: Location.Accuracy.Balanced,
-          });
-          if (!cancelled) {
-            const current: VenueCoords = {
-              latitude: location.coords.latitude,
-              longitude: location.coords.longitude,
-            };
-            setInitialCoords(current);
-            onCoordsChange(current);
-            setLoadingLocation(false);
-            return;
-          }
-        }
+        // GPS, not the network's estimate (see lib/preciseLocation.ts). The map appears at
+        // the first fix; the pin then follows each more precise one.
+        let shown = false;
+        const best = await getPreciseLocation({
+          onProgress: (fix) => {
+            if (cancelled) return;
+            const point: VenueCoords = { latitude: fix.latitude, longitude: fix.longitude };
+            setFixAccuracy(fix.accuracy);
+            onCoordsChange(point);
+            if (!shown) {
+              shown = true;
+              setInitialCoords(point);
+              setLoadingLocation(false);
+            } else {
+              movePin(point);
+            }
+          },
+        });
+        if (!cancelled && best) return;
       } catch {
         // Fall back to default
       }
@@ -235,6 +240,14 @@ export default function VenueMapPicker({
     );
   }, [coords, loadingLocation]);
 
+  /** Moves the map pin (and the geofence circle) to `point`. */
+  const movePin = (point: VenueCoords) => {
+    lastInternalRef.current = point;
+    webViewRef.current?.injectJavaScript(
+      `if (window.updatePosition) { window.updatePosition(${point.latitude}, ${point.longitude}); } true;`
+    );
+  };
+
   // Look up the address of a pin position and hand it to the parent (venue name box)
   const resolvePlaceName = async (point: VenueCoords) => {
     const requestId = ++nameRequestRef.current;
@@ -256,34 +269,28 @@ export default function VenueMapPicker({
           latitude: data.latitude,
           longitude: data.longitude,
         });
-        resolvePlaceName({ latitude: data.latitude, longitude: data.longtitude });
+        setFixAccuracy(null); // placed by hand
+        resolvePlaceName({ latitude: data.latitude, longitude: data.longitude });
       }
     } catch {
       // Ignore unparseable messages
     }
   };
 
-  // Re-center on current user location
+  // Re-center on the phone's exact position (GPS; the pin sharpens as better fixes come in)
   const handleCenterOnUser = async () => {
     setLocatingUser(true);
     try {
-      const { status } = await Location.requestForegroundPermissionsAsync();
-      if (status === 'granted') {
-        const location = await Location.getCurrentPositionAsync({
-          accuracy: Location.Accuracy.Balanced,
-        });
-        const newCoords: VenueCoords = {
-          latitude: location.coords.latitude,
-          longitude: location.coords.longitude,
-        };
-        lastInternalRef.current = newCoords;
-        onCoordsChange(newCoords);
-        webViewRef.current?.injectJavaScript(
-          `if (window.updatePosition) { window.updatePosition(${newCoords.latitude}, ${newCoords.longitude}); } true;`
-        );
-        // Fetch the name of the place the map now points at
-        await resolvePlaceName(newCoords);
-      }
+      const best = await getPreciseLocation({
+        onProgress: (fix) => {
+          const point: VenueCoords = { latitude: fix.latitude, longitude: fix.longitude };
+          setFixAccuracy(fix.accuracy);
+          onCoordsChange(point);
+          movePin(point);
+        },
+      });
+      // Fetch the name of the place the map now points at
+      if (best) await resolvePlaceName({ latitude: best.latitude, longitude: best.longitude });
     } catch {
       // Ignore location error
     } finally {
@@ -367,6 +374,11 @@ export default function VenueMapPicker({
           style={{ color: theme.colors.onSurfaceVariant, fontFamily: 'monospace' }}
         >
           {activeCoords.latitude.toFixed(5)}, {activeCoords.longitude.toFixed(5)} ({geofenceRadius}m)
+          {locatingUser
+            ? ' · finding GPS…'
+            : fixAccuracy != null
+              ? ` · GPS ±${Math.round(fixAccuracy)}m`
+              : ''}
         </Text>
       </View>
     </View>

@@ -5,15 +5,10 @@ import { Icon, Text, useTheme } from 'react-native-paper';
 
 // ─── Types ────────────────────────────────────────────────────
 
-interface CategoryLook {
-    label: string;
-    icon: string;
-    color: string;
-    bgColor: string;
-}
+type CategoryLook = { label: string; icon: string; color: string; bgColor: string };
 
 interface DrillTypeCarouselProps<T extends string> {
-    categories: T[];
+    categories: readonly T[];
     config: Record<T, CategoryLook>;
     selected: T;
     onSelect: (category: T) => void;
@@ -30,17 +25,15 @@ const CYCLE_MS: Record<string, number> = {
     'Warm-up': 700,
     Running: 650,
     Strength: 1100,
-    Jumping: 380, // one half of a bounce (down or up)
     Plyometrics: 190, // quick, low rebounds: barely touching the ground
-    Agility: 1000,
     'Cool-down': 2600,
 };
 
 // ─── Animation loop builder ───────────────────────────────────
 
 function buildLoop(category: string, t: Animated.Value) {
-    // Jumping / Plyometrics: a real bounce. Fall with ease-in, rise with ease-out.
-    if (category === 'Jumping' || category === 'Plyometrics') {
+    // Plyometrics: a real bounce. Fall with ease-in, rise with ease-out.
+    if (category === 'Plyometrics') {
         return Animated.loop(
             Animated.sequence([
                 Animated.timing(t, {
@@ -98,38 +91,9 @@ function DrillMotion({
     }, [active, category, t]);
 
     const map = (input: number[], output: number[] | string[]) =>
-        t.interpolate({ inputRange: input, outputRange: output });
+        t.interpolate({ inputRange: input, outputRange: output as any });
 
     const glyph = <Icon source={icon} size={32} color={color} />;
-
-    // Jumping: the figure bounces with a squash on landing and a shadow on the floor
-    if (category === 'Jumping') {
-        return (
-            <View style={styles.stage}>
-                <Animated.View
-                    style={{
-                        transform: [
-                            { translateY: map([0, 1], [-6, 8]) },
-                            { scaleY: map([0, 0.9, 1], [1, 1, 0.8]) },
-                            { scaleX: map([0, 0.9, 1], [1, 1, 1.15]) },
-                        ],
-                    }}
-                >
-                    {glyph}
-                </Animated.View>
-                <Animated.View
-                    style={[
-                        styles.shadow,
-                        {
-                            backgroundColor: color,
-                            opacity: map([0, 1], [0.1, 0.35]),
-                            transform: [{ scaleX: map([0, 1], [0.5, 1]) }],
-                        },
-                    ]}
-                />
-            </View>
-        );
-    }
 
     // 🔥 Warm-up: a flickering flame
     if (category === 'Warm-up') {
@@ -247,29 +211,6 @@ function DrillMotion({
         );
     }
 
-    // Agility: slides side to side, leaning into each change of direction
-    if (category === 'Agility') {
-        return (
-            <View style={styles.stage}>
-                <Animated.View
-                    style={{
-                        transform: [
-                            { translateX: map([0, 0.5, 1], [-10, 10, -10]) },
-                            {
-                                rotate: map(
-                                    [0, 0.25, 0.5, 0.75, 1],
-                                    ['-6deg', '0deg', '6deg', '0deg', '-6deg']
-                                ),
-                            },
-                        ],
-                    }}
-                >
-                    {glyph}
-                </Animated.View>
-            </View>
-        );
-    }
-
     // 🌬️ Cool-down (and any future type): slow breathing and a gentle drift
     return (
         <View style={styles.stage}>
@@ -319,9 +260,7 @@ function CategoryCard({
     }, [isSelected, pop]);
 
     return (
-        <Animated.View
-            style={{ transform: [{ scale: Animated.multiply(scrollScale, pop) }] }}
-        >
+        <Animated.View style={{ transform: [{ scale: Animated.multiply(scrollScale, pop) }] }}>
             <Pressable
                 onPress={onPress}
                 accessibilityRole="button"
@@ -370,10 +309,7 @@ export default function DrillTypeCarousel<T extends string>({
 
     // Slide the chosen card into view whenever the selection changes
     useEffect(() => {
-        listRef.current?.scrollTo({
-            x: Math.max(0, selectedIndex) * SNAP,
-            animated: true,
-        });
+        listRef.current?.scrollTo({ x: Math.max(0, selectedIndex) * SNAP, animated: true });
     }, [selectedIndex]);
 
     return (
@@ -385,10 +321,9 @@ export default function DrillTypeCarousel<T extends string>({
             snapToInterval={SNAP}
             decelerationRate="fast"
             scrollEventThrottle={16}
-            onScroll={Animated.event(
-                [{ nativeEvent: { contentOffset: { x: scrollX } } }],
-                { useNativeDriver: true }
-            )}
+            onScroll={Animated.event([{ nativeEvent: { contentOffset: { x: scrollX } } }], {
+                useNativeDriver: true,
+            })}
             contentContainerStyle={styles.content}
         >
             {categories.map((cat, i) => {
@@ -398,7 +333,6 @@ export default function DrillTypeCarousel<T extends string>({
                     outputRange: [0.92, 1, 0.92],
                     extrapolate: 'clamp',
                 });
-
                 return (
                     <CategoryCard
                         key={cat}

@@ -3,6 +3,8 @@
 -- Run this script in your Supabase SQL Editor (Dashboard -> SQL Editor -> New query).
 -- Run supabase_wearer_verification.sql and supabase_coach_live_monitoring.sql first
 -- (and supabase_athlete_names.sql for real names in the push). Safe to run more than once.
+-- TEAMS: after running this file, run supabase_teams_push.sql again (it keeps these
+-- pushes inside one team).
 --
 -- First time the watch comes off during a session: the athlete verifies on their phone
 -- (phone beside the watch + face check), once. Second time (and every time after): the

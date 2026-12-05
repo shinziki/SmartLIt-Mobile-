@@ -1,8 +1,6 @@
 import { saveSignedInRole } from '@/lib/authRole';
 import { saveCoachLogin } from '@/lib/coachSession';
-import { findAccountByEmail, loginEmailForUsername, signInWithAccountPassword } from '@/lib/accountLookup';
-import { hashPassword, verifyPassword } from '@/lib/privacy';
-import { supabase } from '@/lib/supabase';
+import { signInAccount } from '@/lib/accountLookup';
 import { useRouter } from 'expo-router';
 import React, { useState } from 'react';
 import {
@@ -49,68 +47,18 @@ export default function CoachSignInScreen() {
     setError('');
 
     try {
-      const isEmail = input.includes('@');
-
-      // 1. Look up coach in tbl_coaches
-      // '*' works before and after the privacy migration
-      const { data: coachData, error: lookupError } = isEmail
-        ? await findAccountByEmail('tbl_coaches', input, '*')
-        : await supabase.from('tbl_coaches').select('*').ilike('username', input).maybeSingle();
-
-      if (lookupError) {
-        console.error('Supabase lookup error:', lookupError.message);
-      }
-
-      // Couldn't check (slow / no connection): that's not "no account", say so
-      if (!coachData && lookupError) {
-        setError(
-          "Couldn't reach the server to check your account. Check your internet connection and try again."
-        );
+      // Signs in first and only then reads the coach's own row: the account tables don't
+      // answer signed-out users, and every coach screen needs the Supabase login
+      const result = await signInAccount('coach', input, password);
+      if (!result.ok) {
+        setError(result.message);
         setSnackbarVisible(true);
         setLoading(false);
         return;
       }
 
-      if (!coachData) {
-        const errMsg = 'No coach account found with that username or email.';
-        setError(errMsg);
-        setSnackbarVisible(true);
-        setLoading(false);
-        return;
-      }
-
-      // 2. Validate against the password hash in tbl_coaches
-      const check = verifyPassword(password, coachData.password);
-      if (!check.ok) {
-        setError('Invalid username or password.');
-        setSnackbarVisible(true);
-        setLoading(false);
-        return;
-      }
-      if (check.needsUpgrade) {
-        // Older row still holding a plain-text password: store it hashed from now on
-        const passwordHash = hashPassword(password);
-        await supabase
-          .from('tbl_coaches')
-          .update({ password: passwordHash, confirmPassword: passwordHash })
-          .eq('id', coachData.id);
-      }
-
-      // 3. Sign in with Supabase Auth (the table only has a masked email)
-      const loginEmail = isEmail
-        ? input
-        : await loginEmailForUsername(input, 'coach', coachData.email);
-      if (loginEmail) {
-        // Repairs an unconfirmed or out-of-sync Auth login, so the coach always gets a real
-        // session (needed for athletes' full names and changing the profile picture)
-        const signInError = await signInWithAccountPassword('coach', input, loginEmail, password);
-        if (signInError) {
-          console.warn('Supabase Auth error:', signInError.message);
-        }
-      }
-
-      // Persist coach login so it survives app restarts (email hash if the email is unknown)
-      await saveCoachLogin(loginEmail ?? coachData.email_hash ?? coachData.email);
+      // Persist coach login so it survives app restarts
+      await saveCoachLogin(result.email);
       await saveSignedInRole('coach');
 
       // Success → the privacy notice (until agreed), then the coach dashboard

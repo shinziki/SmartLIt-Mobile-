@@ -2,7 +2,7 @@ import DateTimePicker, {
   DateTimePickerEvent,
 } from '@react-native-community/datetimepicker';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   KeyboardAvoidingView,
@@ -26,6 +26,8 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import DrillsEditor, { DrillItem } from '../../components/DrillsEditor';
 import { normalizeCategory } from '@/constants/regimes';
+import { getActiveTeamId, listMyTeams } from '@/lib/coachTeams';
+import { drillHasSetsReps } from '@/lib/drillTargets';
 import VenueMapPicker, { VenueCoords } from '../../components/VenueMapPicker';
 import { geocodePlace } from '../../lib/geocode';
 import {
@@ -33,14 +35,9 @@ import {
   getCurrentCoachRecord,
   getUpcomingSessions,
   LocationType,
-  SessionType,
   updateSession,
+  parseClockTime,
 } from '../../lib/sessionService';
-
-const SESSION_TYPE_BUTTONS = [
-  { value: 'training' as SessionType, label: 'Training' },
-  { value: 'sc' as SessionType, label: 'S&C' },
-];
 
 const LOCATION_TYPE_BUTTONS = [
   { value: 'venue' as LocationType, label: 'Venue', icon: 'map-marker' },
@@ -73,12 +70,11 @@ function parseDbDate(value: string): Date {
 
 /** Parses a stored "4:00 PM" time onto `day`; null for "TBD" or unreadable values. */
 function parseDbTime(value: string | null | undefined, day: Date): Date | null {
-  const match = value?.trim().match(/^(\d{1,2}):(\d{2})\s*([AP]M)$/i);
-  if (!match) return null;
-  let hours = Number(match[1]) % 12;
-  if (match[3].toUpperCase() === 'PM') hours += 12;
+  // Also reads times saved as "4:00?PM" (see parseClockTime)
+  const t = parseClockTime(value);
+  if (!t) return null;
   const result = new Date(day);
-  result.setHours(hours, Number(match[2]), 0, 0);
+  result.setHours(t.hours, t.minutes, 0, 0);
   return result;
 }
 
@@ -94,7 +90,6 @@ export default function AddSessionScreen() {
 
   // Form state
   const [title, setTitle] = useState('');
-  const [sessionType, setSessionType] = useState<SessionType>('training');
   const [date, setDate] = useState(new Date());
   const [startTime, setStartTime] = useState<Date | null>(null);
   const [endTime, setEndTime] = useState<Date | null>(null);
@@ -154,7 +149,6 @@ export default function AddSessionScreen() {
         }
         const day = parseDbDate(session.date);
         setTitle(session.title);
-        setSessionType(session.sessionType);
         setDate(day);
         setStartTime(parseDbTime(session.startTime, day));
         setEndTime(parseDbTime(session.endTime, day));
@@ -174,9 +168,11 @@ export default function AddSessionScreen() {
             name: d.name,
             durationMinutes: d.durationMinutes,
             category: normalizeCategory(d.category),
-            sets: d.sets,
-            reps: d.reps,
-            restSeconds: d.restSeconds,
+            // Warm-up and Running no longer have sets × reps
+            ...(drillHasSetsReps(normalizeCategory(d.category))
+              ? { sets: d.sets, reps: d.reps, restSeconds: d.restSeconds }
+              : {}),
+            restAfterSeconds: d.restAfterSeconds,
             // Drills from a drill type that no longer exists can't be picked again
             workouts:
               normalizeCategory(d.category) === d.category
@@ -204,6 +200,19 @@ export default function AddSessionScreen() {
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [showStartTimePicker, setShowStartTimePicker] = useState(false);
   const [showEndTimePicker, setShowEndTimePicker] = useState(false);
+
+  // The session ends when its workouts do: start time + the total of the drill durations
+  // (the "N min total" shown in the drills editor). Picked by hand only when there are no drills.
+  const totalDurationMinutes = useMemo(
+    () => drills.reduce((sum, d) => sum + (Number(d.durationMinutes) || 0), 0),
+    [drills]
+  );
+  const endIsAuto = totalDurationMinutes > 0;
+  const shownEndTime = endIsAuto
+    ? startTime
+      ? new Date(startTime.getTime() + totalDurationMinutes * 60_000)
+      : null
+    : endTime;
 
   // ─── Date / Time Handlers ───
 
@@ -235,14 +244,18 @@ export default function AddSessionScreen() {
       return;
     }
 
+    // Times are stored without a date, so the session has to end on the day it starts
+    if (startTime && shownEndTime && shownEndTime.getDate() !== startTime.getDate()) {
+      Alert.alert(
+        'Ends after midnight',
+        `Starting at ${formatTime(startTime)}, ${totalDurationMinutes} min of workouts would run past midnight. Choose an earlier start time or shorten the drills.`
+      );
+      return;
+    }
+
     setSaving(true);
 
     try {
-      const totalDurationMinutes = drills.reduce(
-        (sum, d) => sum + (Number(d.durationMinutes) || 0),
-        0
-      );
-
       const namedDrills = drills.map((d, i) => ({
         ...d,
         name:
@@ -253,10 +266,9 @@ export default function AddSessionScreen() {
 
       const details = {
         title: title.trim(),
-        sessionType,
         date,
         startTime,
-        endTime,
+        endTime: shownEndTime,
         locationType,
         venueName: locationType === 'venue' ? venueName.trim() : null,
         latitude: locationType === 'venue' ? venueCoords?.latitude : null,
@@ -274,7 +286,17 @@ export default function AddSessionScreen() {
       } else {
         // Looked up when the form opened; asked again only if that didn't work
         const coach = (await coachRecordRef.current?.catch(() => null)) ?? (await getCurrentCoachRecord());
-        const created = await createSession({ ...details, coachId: coach?.id, coachName: coach?.fullName });
+        // A session is for one team: the one the coach is looking at
+        const teamId = await getActiveTeamId();
+        if (teamId == null) {
+          Alert.alert('Choose a team first', 'Sessions belong to a team. Create a team, or pick one, then add the session.', [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Teams', onPress: () => router.push('/coach/teams' as any) },
+          ]);
+          return;
+        }
+        const teamName = (await listMyTeams().catch(() => [])).find((t) => t.id === teamId)?.name;
+        const created = await createSession({ ...details, coachId: coach?.id, coachName: coach?.fullName, teamId });
         if (String(created.id).startsWith('local-')) {
           // The server couldn't be reached: athletes won't see it yet
           Alert.alert(
@@ -284,7 +306,7 @@ export default function AddSessionScreen() {
           );
           return;
         }
-        Alert.alert('Session Created', 'Upcoming session has been saved successfully!', [
+        Alert.alert('Session Created', `Upcoming session has been saved${teamName ? ` for ${teamName}` : ''}!`, [
           { text: 'OK', onPress: () => router.back() },
         ]);
       }
@@ -353,21 +375,6 @@ export default function AddSessionScreen() {
             outlineStyle={styles.inputOutline}
           />
 
-          {/* ═══ SESSION TYPE ═══ */}
-          <Text
-            variant="titleMedium"
-            style={[styles.sectionLabel, { color: theme.colors.primary }]}
-          >
-            Session type
-          </Text>
-
-          <SegmentedButtons
-            value={sessionType}
-            onValueChange={(val) => setSessionType(val as SessionType)}
-            buttons={SESSION_TYPE_BUTTONS}
-            style={styles.segmentedButtons}
-          />
-
           {/* ═══ SCHEDULE ═══ */}
           <Text
             variant="titleMedium"
@@ -424,24 +431,35 @@ export default function AddSessionScreen() {
               </Pressable>
             </View>
             <View style={styles.timeField}>
-              <Pressable onPress={() => setShowEndTimePicker(true)}>
+              <Pressable onPress={() => !endIsAuto && setShowEndTimePicker(true)}>
                 <TextInput
                   mode="outlined"
                   label="End time"
-                  value={endTime ? formatTime(endTime) : ''}
+                  value={shownEndTime ? formatTime(shownEndTime) : ''}
                   editable={false}
                   style={styles.timeInput}
                   outlineStyle={styles.inputOutline}
                   right={
                     <TextInput.Icon
-                      icon="clock-outline"
-                      onPress={() => setShowEndTimePicker(true)}
+                      icon={endIsAuto ? 'timer-sand' : 'clock-outline'}
+                      onPress={() => !endIsAuto && setShowEndTimePicker(true)}
                     />
                   }
                 />
               </Pressable>
             </View>
           </View>
+
+          {endIsAuto && (
+            <Text
+              variant="bodySmall"
+              style={[styles.endTimeNote, { color: theme.colors.onSurfaceVariant }]}
+            >
+              {startTime
+                ? `Ends ${totalDurationMinutes} min after the start: the total of the workouts below.`
+                : `Set a start time: the end time is the start plus the ${totalDurationMinutes} min of workouts.`}
+            </Text>
+          )}
 
           {showStartTimePicker && (
             <DateTimePicker
@@ -665,6 +683,10 @@ const styles = StyleSheet.create({
   timeInput: {
     marginBottom: 12,
     backgroundColor: 'transparent',
+  },
+  endTimeNote: {
+    marginTop: -6,
+    marginBottom: 12,
   },
 
   // ─── Location Toggle ───

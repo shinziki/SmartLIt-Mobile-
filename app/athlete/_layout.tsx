@@ -12,6 +12,7 @@ import { lookupActiveDeviceLink, unlinkWatchDeviceOfflineSafe } from '@/lib/devi
 import { whenConsented } from '@/lib/privacyConsent';
 import { keepPushRegistered, listenForNotificationTaps } from '@/lib/pushNotifications';
 import { supabase } from '@/lib/supabase';
+import { trackingService } from '@/lib/trackingService';
 import { getPendingSyncCount, subscribeSyncStatus } from '@/lib/sessionService';
 import { updateSyncPendingReminder } from '@/lib/trainingAlerts';
 import { createNavigationBar, tabScreenOptions } from '@/components/ui/NavigationBar';
@@ -47,8 +48,14 @@ export default function AthleteLayout() {
     };
     connect().catch(() => undefined);
     const sub = AppState.addEventListener('change', (state) => {
-      if (state === 'active') connect().catch(() => undefined);
-      else stopWatchLink();
+      if (state === 'active') {
+        connect().catch(() => undefined);
+        return;
+      }
+      // Phone on the bench: stay linked while the watch holds or runs a session, so a session
+      // started from the wrist reaches the phone even with its screen off
+      if (trackingService.getState().isActive || trackingService.peekArmedRun()) return;
+      stopWatchLink();
     });
     return () => {
       cancelled = true;
@@ -168,10 +175,23 @@ export default function AthleteLayout() {
         }}
       />
       <Tabs.Screen
+        name="join-team"
+        options={{
+          href: null,
+          tabBarStyle: { display: 'none' },
+        }}
+      />
+      <Tabs.Screen
         name="privacy-consent"
         options={{
           href: null,
           tabBarStyle: { display: 'none' },
+        }}
+      />
+      <Tabs.Screen
+        name="backup"
+        options={{
+          href: null,
         }}
       />
       <Tabs.Screen

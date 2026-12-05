@@ -4,6 +4,8 @@
 -- Run supabase_session_progress.sql, supabase_push_notifications.sql,
 -- supabase_wearer_verification.sql and supabase_face_verification.sql first.
 -- Safe to run more than once.
+-- TEAMS: after running this file, run supabase_teams_push.sql again (it keeps these
+-- pushes inside one team).
 --
 --   1. Live details on each athlete's progress row (watch on wrist, heart rate, ...)
 --   2. Realtime: coach screens update the moment an athlete's phone uploads

@@ -98,6 +98,36 @@ export async function getProfilePhotoUrls(userIds: string[]): Promise<Map<string
   return new Map(data.map((r: any) => [String(r.user_id), publicUrl(r.storage_path, r.updated_at)]));
 }
 
+const ATHLETE_PHOTOS_KEY = '@smartathlete_athlete_photos_v1';
+
+/**
+ * Every athlete's profile photo URL, keyed by athlete id (coach's athlete list). Needs
+ * supabase_athlete_photos.sql: photos are stored per login, which the athlete list doesn't
+ * know. The last list is kept on the phone, so a slow or failed lookup still shows photos.
+ */
+export async function getAthletePhotoUrls(): Promise<Map<number, string>> {
+  try {
+    const { data, error } = await supabase.rpc('sa_athlete_photos');
+    if (error) throw error;
+    const entries: [number, string][] = (Array.isArray(data) ? data : []).map((r: any) => [
+      Number(r.athlete_id),
+      publicUrl(r.storage_path, r.updated_at),
+    ]);
+    await AsyncStorage.setItem(ATHLETE_PHOTOS_KEY, JSON.stringify(entries)).catch(() => undefined);
+    return new Map(entries);
+  } catch (err: any) {
+    if (/sa_athlete_photos/.test(err?.message ?? '')) {
+      console.warn('[profilePhoto] Run supabase_athlete_photos.sql to show athlete photos to coaches');
+    }
+    try {
+      const raw = await AsyncStorage.getItem(ATHLETE_PHOTOS_KEY);
+      return new Map(raw ? (JSON.parse(raw) as [number, string][]) : []);
+    } catch {
+      return new Map();
+    }
+  }
+}
+
 /** Profile picture state for face checks (athletes). */
 export interface PhotoLockStatus {
   /** Used for a face check: only the coach can change it now */

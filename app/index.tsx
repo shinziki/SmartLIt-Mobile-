@@ -76,23 +76,11 @@ export default function WelcomeScreen() {
           }
           // Signed in but no profile in either table: show the welcome screen
         } else if (savedCoach) {
-          // No Supabase auth session: fall back to a saved coach login
-          const coach = await findAccountByEmail('tbl_coaches', savedCoach, 'id').catch(
-            (error) => ({ data: null, error })
-          );
-          if (cancelled) return;
-          if (coach.error) {
-            // Offline: trust the saved coach login for now
-            go('coach');
-            return;
-          }
-          if (coach.data) {
-            // Online but never really signed in: athletes' full names and the profile
-            // picture need a Supabase login, so ask for the password once more
-            await clearCoachLogin();
-            if (!cancelled) router.replace('/coach-sign-in');
-            return;
-          }
+          // A coach login saved by an older version, without a Supabase session: every
+          // coach screen needs the session now (team rules), so ask for the password again
+          await clearCoachLogin();
+          if (!cancelled) router.replace('/coach-sign-in');
+          return;
         }
       } catch (err) {
         console.warn('Session restore error:', err);

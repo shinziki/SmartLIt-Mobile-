@@ -141,6 +141,20 @@ export default function AthleteRegisterScreen() {
                 setLoading(false);
                 return;
             }
+            // Saving the profile needs a signed-in session (the tables only accept their own
+            // account's row). Accounts are confirmed automatically (supabase_login_sync.sql).
+            if (!authData.session) {
+                const { error: sessionError } = await supabase.auth.signInWithPassword({
+                    email: email.trim(),
+                    password,
+                });
+                if (sessionError) {
+                    setError(`Your account was created but could not be opened: ${sessionError.message}`);
+                    setSnackbarVisible(true);
+                    setLoading(false);
+                    return;
+                }
+            }
             // 3. Save profile metadata into your Supabase database table. Names and email
             // are stored masked (the real values live in Supabase Auth), the password as a hash.
             const passwordHash = hashPassword(password);

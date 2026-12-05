@@ -16,6 +16,8 @@ interface WorkoutCarouselProps {
     color: string;
     bgColor: string;
     onToggle: (workoutName: string) => void;
+    /** Why a workout can't be picked right now (null = it can) */
+    lockedReason?: (workoutName: string) => string | null;
 }
 
 // How long one cycle of each motion lasts (ms)
@@ -209,6 +211,7 @@ function WorkoutCard({
     workout,
     index,
     isPicked,
+    locked,
     color,
     bgColor,
     onPress,
@@ -216,6 +219,8 @@ function WorkoutCard({
     workout: Workout;
     index: number;
     isPicked: boolean;
+    /** Why it can't be picked (null = it can) */
+    locked: string | null;
     color: string;
     bgColor: string;
     onPress: () => void;
@@ -261,13 +266,16 @@ function WorkoutCard({
         >
             <Pressable
                 onPress={onPress}
+                disabled={!!locked}
                 accessibilityRole="button"
-                accessibilityState={{ selected: isPicked }}
+                accessibilityState={{ selected: isPicked, disabled: !!locked }}
+                accessibilityHint={locked ?? undefined}
                 style={[
                     styles.card,
                     {
                         backgroundColor: isPicked ? bgColor : theme.colors.surface,
                         borderColor: isPicked ? color : theme.colors.outlineVariant,
+                        opacity: locked ? 0.45 : 1,
                     },
                 ]}
             >
@@ -280,11 +288,16 @@ function WorkoutCard({
                     />
                     <View style={{ flex: 1 }} />
                     <Icon
-                        source={isPicked ? 'check-circle' : 'plus-circle-outline'}
+                        source={isPicked ? 'check-circle' : locked ? 'lock-outline' : 'plus-circle-outline'}
                         size={22}
                         color={tone}
                     />
                 </View>
+                {locked ? (
+                    <Text variant="labelSmall" numberOfLines={2} style={{ color: theme.colors.onSurfaceVariant, fontWeight: '700' }}>
+                        {locked}
+                    </Text>
+                ) : null}
 
                 {workout.group ? (
                     <Text
@@ -328,6 +341,7 @@ export default function WorkoutCarousel({
     color,
     bgColor,
     onToggle,
+    lockedReason,
 }: WorkoutCarouselProps) {
     return (
         <ScrollView
@@ -346,6 +360,7 @@ export default function WorkoutCarousel({
                     workout={w}
                     index={i}
                     isPicked={picked.includes(w.name)}
+                    locked={picked.includes(w.name) ? null : lockedReason?.(w.name) ?? null}
                     color={color}
                     bgColor={bgColor}
                     onPress={() => {

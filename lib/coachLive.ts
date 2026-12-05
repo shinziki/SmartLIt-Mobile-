@@ -1,9 +1,10 @@
 import { getAthleteRealNames, realNameOr } from './athleteNames';
+import { listMyTeams } from './coachTeams';
 import Constants from 'expo-constants';
 import * as Notifications from 'expo-notifications';
 import { AppState, Platform } from 'react-native';
 
-import { notifySessionEvent, prepareSessionNotifications, setCoachLiveForeground } from './sessionNotifications';
+import { coachEventKey, firstSighting, notifySessionEvent, prepareSessionNotifications } from './sessionNotifications';
 import {
   AcceptedAthlete,
   athleteSyncState,
@@ -25,6 +26,10 @@ import { supabase } from './supabase';
  *   * Alerts: start / finish / left venue / unverified. Pushed by the database when the
  *     app is closed (supabase_coach_live_monitoring.sql); shown from realtime while the
  *     coach has the app open (those pushes are then hidden so nothing shows twice).
+ *
+ * Teams: the database only sends a coach the rows of athletes on their own teams (RLS
+ * applies to realtime too), so alerts never include another coach's athletes. They cover
+ * all of the coach's teams, like the pushes, not only the team on screen.
  */
 
 // ─── Realtime ────────────────────────────────────────────────
@@ -193,6 +198,7 @@ export function startCoachLiveAlerts(): () => void {
   >();
   const names = new Map<string, string>();
   const titles = new Map<string, string>();
+  const teamOf = new Map<string, number | null>();
   let ready = false;
 
   const remember = (p: {
@@ -216,10 +222,12 @@ export function startCoachLiveAlerts(): () => void {
     });
 
   const loadContext = async () => {
+    // Sessions of the team on screen (names of who checked in come with them)
     const sessions = await getUpcomingSessions();
     const running = sessions.filter((s) => !isSessionEnded(s));
     for (const s of running) {
       titles.set(String(s.id), s.title);
+      teamOf.set(String(s.id), s.teamId ?? null);
       for (const a of s.acceptedAthletes || []) names.set(`${s.id}:${a.athleteId}`, a.athleteName);
     }
     const progress = await getSessionProgress(running.map((s) => s.id));
@@ -234,7 +242,35 @@ export function startCoachLiveAlerts(): () => void {
         supervision_requested_at: p.supervision?.requestedAt ?? null,
       });
     }
+    // Athletes training on the coach's other teams right now, so their next upload isn't
+    // taken for a new start (the database returns only the coach's own athletes)
+    const since = new Date(Date.now() - 24 * 3600_000).toISOString();
+    const { data: recent } = await supabase
+      .from('tbl_session_progress')
+      .select('session_id, athlete_id, status, boundary_status, verify_status, supervision_status, supervision_requested_at')
+      .gte('synced_at', since);
+    for (const r of recent ?? []) {
+      if (!known.has(`${r.session_id}:${r.athlete_id}`)) remember(r);
+    }
     ready = true;
+  };
+
+  // A session of another of the coach's teams: its title and team, read once
+  const loadSession = async (sessionId: unknown) => {
+    const { data } = await supabase.from('tbl_sessions').select('id, title, team_id').eq('id', Number(sessionId)).maybeSingle();
+    if (!data) return;
+    titles.set(String(data.id), data.title);
+    teamOf.set(String(data.id), data.team_id != null ? Number(data.team_id) : null);
+  };
+
+  // " · Team name" when the coach runs more than one team (same as the pushes)
+  const teamSuffix = async (sessionId: unknown): Promise<string> => {
+    const teamId = teamOf.get(String(sessionId));
+    if (teamId == null) return '';
+    const teams = await listMyTeams().catch(() => []);
+    if (teams.length < 2) return '';
+    const team = teams.find((t) => t.id === teamId);
+    return team ? ` · ${team.name}` : '';
   };
   loadContext().catch(() => {
     ready = true;
@@ -255,29 +291,31 @@ export function startCoachLiveAlerts(): () => void {
     const supervise = known.get(key)?.supervise ?? null;
     if (AppState.currentState !== 'active') return; // the database push covers this
 
-    if (!titles.has(String(row.session_id))) await loadContext().catch(() => undefined);
-    const who = names.get(key) ?? `Athlete #${row.athlete_id}`;
-    const title = titles.get(String(row.session_id)) ?? 'Session';
+    if (!titles.has(String(row.session_id))) await loadSession(row.session_id).catch(() => undefined);
+    const who =
+      names.get(key) ??
+      realNameOr(await getAthleteRealNames().catch(() => new Map()), row.athlete_id, `Athlete #${row.athlete_id}`);
+    const title = (titles.get(String(row.session_id)) ?? 'Session') + (await teamSuffix(row.session_id));
+    // Same event names as the database push, so the copy that arrives second is dropped
+    const say = (event: string, heading: string, body: string) => {
+      if (firstSighting(coachEventKey(row.session_id, row.athlete_id, event))) notifySessionEvent(heading, body);
+    };
 
     if (supervise && supervise !== prev?.supervise) {
-      notifySessionEvent(`👀 Confirm ${who}`, `${title} · watch taken off again. Check it's them wearing it.`);
+      say(`supervise:${supervise}`, `👀 Confirm ${who}`, `${title} · watch taken off again. Check it's them wearing it.`);
     } else if (!prev && row.status === 'in_progress') {
-      notifySessionEvent(`▶ ${who} started`, `${title} · training now`);
+      say('started', `▶ ${who} started`, `${title} · training now`);
     } else if (row.status === 'completed' && prev?.status !== 'completed') {
-      notifySessionEvent(`🏁 ${who} finished`, `${title} · ${Math.round((row.elapsed_seconds ?? 0) / 60)} min`);
+      say('finished', `🏁 ${who} finished`, `${title} · ${Math.round((row.elapsed_seconds ?? 0) / 60)} min`);
     } else if (
       (row.boundary_status === 'outside' || row.boundary_status === 'stopped') &&
       prev?.boundary !== row.boundary_status
     ) {
-      notifySessionEvent(`⛔ ${who} left the venue`, title);
+      say('left_venue', `⛔ ${who} left the venue`, title);
     } else if (row.verify_status === 'unverified' && prev?.verify !== 'unverified') {
-      notifySessionEvent(`⚠ ${who}: wearer not verified`, `${title} · review on the session roster`);
+      say('unverified', `⚠ ${who}: wearer not verified`, `${title} · review on the session roster`);
     }
   });
 
-  setCoachLiveForeground(true);
-  return () => {
-    setCoachLiveForeground(false);
-    unsubscribe();
-  };
+  return unsubscribe;
 }

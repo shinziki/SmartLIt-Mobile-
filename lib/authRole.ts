@@ -1,4 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { clearCoachTeams } from './coachTeams';
 import { unregisterPushNotifications } from './pushNotifications';
 import { supabase } from './supabase';
 
@@ -48,6 +49,7 @@ export async function clearSignedInRole(): Promise<void> {
 export async function signOutOnThisPhone(): Promise<void> {
   await unregisterPushNotifications();
   await clearSignedInRole();
+  await clearCoachTeams();
   try {
     const { error } = await supabase.auth.signOut();
     if (!error) return;

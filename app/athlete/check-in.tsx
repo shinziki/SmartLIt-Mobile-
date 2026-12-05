@@ -45,12 +45,26 @@ import {
   getSessionStartGate,
 } from '@/lib/sessionService';
 import { scheduleSessionReminders } from '@/lib/sessionReminders';
+import { getPreciseLocation } from '@/lib/preciseLocation';
+import { handSessionToWatch } from '@/lib/watchHandOver';
 import { useNow } from '@/lib/useNow';
 import { prefetchProfileFace } from '@/lib/faceMatch';
-import { authenticateOwner, rememberVerifiedForSession } from '@/lib/wearerVerification';
+import { authenticateOwner, rememberVerifiedForSession, wasVerifiedForSession } from '@/lib/wearerVerification';
 
 /** Reject GPS fixes less accurate than this (meters) when verifying attendance. */
 const MAX_ACCEPTABLE_ACCURACY_M = 100;
+/** Ignore cached fixes older than this (some phones hand back where the phone was hours ago first). */
+const MAX_FIX_AGE_MS = 2 * 60 * 1000;
+/**
+ * Inside the venue only on a fix at least this precise, or as precise as the venue's radius
+ * when that is larger. A 100 m-accurate fix "inside" a 40 m area could really be 100 m
+ * away: the athlete could be checked in from outside the venue (pilot 2026-11-26).
+ */
+const MIN_INSIDE_ACCURACY_M = 25;
+/** Automatic check-in waits for this many fixes in a row inside the area (not one GPS jump). */
+const AUTO_CHECK_IN_FIXES = 2;
+/** With no usable fix after this long, tell the athlete why instead of spinning forever. */
+const NO_FIX_HINT_AFTER_MS = 25 * 1000;
 
 /** Great-circle distance in meters between two coordinates. */
 function distanceMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
@@ -331,11 +345,37 @@ export default function CheckInScreen() {
           } catch {}
         }
       }
-      setUpcomingSession(session);
-      getJerseyNumbersByAthlete().then(setJerseyById).catch(() => undefined);
-      setPendingSync(
-        !!session && pend.some((p) => String(p.sessionId) === String(session.id))
+      // A check-in still waiting to sync (made offline / on a slow connection) is a check-in:
+      // without it the athlete was shown "Check In" again and asked for another face check
+      const mine = session
+        ? pend.filter(
+            (p) =>
+              String(p.sessionId) === String(session.id) &&
+              (!athlete || Number(p.athleteId) === Number(athlete.id))
+          )
+        : [];
+      const missing = mine.filter(
+        (p) => !(session?.acceptedAthletes ?? []).some((a) => Number(a.athleteId) === Number(p.athleteId))
       );
+      setUpcomingSession(
+        session && missing.length > 0
+          ? {
+              ...session,
+              acceptedAthletes: [
+                ...(session.acceptedAthletes ?? []),
+                ...missing.map((p) => ({
+                  athleteId: p.athleteId,
+                  athleteName: p.athleteName,
+                  username: p.username,
+                  status: p.status,
+                  acceptedAt: p.acceptedAt,
+                })),
+              ],
+            }
+          : session
+      );
+      getJerseyNumbersByAthlete().then(setJerseyById).catch(() => undefined);
+      setPendingSync(mine.length > 0);
     } catch (err) {
       console.error('Failed to load check-in data:', err);
     } finally {
@@ -355,7 +395,15 @@ export default function CheckInScreen() {
   // Athlete's latest trustworthy GPS fix (shown on the venue map)
   const [myPos, setMyPos] = useState<{ latitude: number; longitude: number } | null>(null);
   const [locStatus, setLocStatus] = useState<'checking' | 'denied' | 'ok'>('checking');
+  // Accuracy (m) of the fix behind `distance`, shown next to it so a bad reading is obvious
+  const [fixAccuracy, setFixAccuracy] = useState<number | null>(null);
+  // No usable fix for a while (no GPS signal indoors, or a phone without Google Play services)
+  const [noFixYet, setNoFixYet] = useState(false);
   const autoAttemptedFor = useRef<string | null>(null);
+  // Fixes in a row that put the athlete inside the venue area (see AUTO_CHECK_IN_FIXES)
+  const [insideFixes, setInsideFixes] = useState(0);
+  // Check In pressed while the last fix said "outside": getting a fresh, precise one
+  const [checkingLocation, setCheckingLocation] = useState(false);
 
   // Prepare the profile picture for face checks while online (they also work offline later)
   useEffect(() => {
@@ -373,7 +421,43 @@ export default function CheckInScreen() {
     venueLat != null &&
     venueLng != null;
   const alreadyIn = hasAthleteAccepted(upcomingSession, athleteRecord?.id);
-  const insideGeofence = distance != null && distance <= radius;
+  // Inside only when the fix is precise enough to tell (see MIN_INSIDE_ACCURACY_M)
+  const insideAccuracyM = Math.max(MIN_INSIDE_ACCURACY_M, radius);
+  const fixPreciseEnough = fixAccuracy == null || fixAccuracy <= insideAccuracyM;
+  const insideGeofence = distance != null && distance <= radius && fixPreciseEnough;
+
+  // The face check is done here, at check-in (Start doesn't open the camera). Checked in
+  // without it (the automatic check-in's face check failed, or checked in on another phone):
+  // the athlete verifies with "Verify face" before they can start.
+  const [faceVerified, setFaceVerified] = useState<boolean | null>(null);
+  const [verifyingFace, setVerifyingFace] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    setFaceVerified(null);
+    if (!upcomingSession) return;
+    wasVerifiedForSession(upcomingSession).then((v) => {
+      if (!cancelled) setFaceVerified(v);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionKey, alreadyIn]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleVerifyFace = async () => {
+    if (!upcomingSession || verifyingFace) return;
+    setVerifyingFace(true);
+    try {
+      const owner = await authenticateOwner('Verify it’s you for this session');
+      if (!owner.ok) {
+        if (owner.reason !== 'cancelled') Alert.alert('Not Verified', owner.message);
+        return;
+      }
+      await rememberVerifiedForSession(upcomingSession);
+      setFaceVerified(true);
+    } finally {
+      setVerifyingFace(false);
+    }
+  };
 
   // Re-evaluate the check-in window every 15s
   const [nowTick, setNowTick] = useState(() => new Date());
@@ -421,10 +505,18 @@ export default function CheckInScreen() {
   useEffect(() => {
     if (gpsMode === 'off' || venueLat == null || venueLng == null) {
       setDistance(null);
+      setFixAccuracy(null);
+      setNoFixYet(false);
+      setInsideFixes(0);
       return;
     }
     let sub: Location.LocationSubscription | null = null;
     let cancelled = false;
+    let gotUsableFix = false;
+    setNoFixYet(false);
+    const noFixTimer = setTimeout(() => {
+      if (!cancelled && !gotUsableFix) setNoFixYet(true);
+    }, NO_FIX_HINT_AFTER_MS);
 
     (async () => {
       try {
@@ -433,10 +525,14 @@ export default function CheckInScreen() {
           if (!cancelled) setLocStatus('denied');
           return;
         }
+        // distanceInterval 0: keep reporting while the phone stands still. With 5-10 m, a phone
+        // that was already at the venue (not moving) got one early, rough fix and no more, so
+        // it stayed "outside" and the automatic check-in (two fixes inside) never came
+        // (pilot 2026-11-30).
         sub = await Location.watchPositionAsync(
           gpsMode === 'onScreen'
-            ? { accuracy: Location.Accuracy.High, distanceInterval: 5, timeInterval: 3000 }
-            : { accuracy: Location.Accuracy.High, distanceInterval: 10, timeInterval: 10000 },
+            ? { accuracy: Location.Accuracy.BestForNavigation, distanceInterval: 0, timeInterval: 2000 }
+            : { accuracy: Location.Accuracy.High, distanceInterval: 0, timeInterval: 10000 },
           (pos) => {
             if (cancelled) return;
             setLocStatus('ok');
@@ -445,18 +541,27 @@ export default function CheckInScreen() {
               longitude: pos.coords.longitude,
               accuracy: pos.coords.accuracy ?? null,
             };
-            // Ignore spoofed (mock) or very imprecise fixes
+            // Ignore spoofed (mock), very imprecise, or stale cached fixes
             if (
               (pos as any).mocked === true ||
-              (pos.coords.accuracy != null && pos.coords.accuracy > MAX_ACCEPTABLE_ACCURACY_M)
+              (pos.coords.accuracy != null && pos.coords.accuracy > MAX_ACCEPTABLE_ACCURACY_M) ||
+              (pos.timestamp != null && Date.now() - pos.timestamp > MAX_FIX_AGE_MS)
             ) {
               setDistance(null);
+              setFixAccuracy(null);
+              setInsideFixes(0);
               return;
             }
+            gotUsableFix = true;
+            setNoFixYet(false);
+            setFixAccuracy(pos.coords.accuracy ?? null);
             setMyPos({ latitude: pos.coords.latitude, longitude: pos.coords.longitude });
-            setDistance(
-              distanceMeters(pos.coords.latitude, pos.coords.longitude, venueLat, venueLng)
-            );
+            const d = distanceMeters(pos.coords.latitude, pos.coords.longitude, venueLat, venueLng);
+            setDistance(d);
+            const r = radius;
+            const inside =
+              d <= r && (pos.coords.accuracy == null || pos.coords.accuracy <= Math.max(MIN_INSIDE_ACCURACY_M, r));
+            setInsideFixes((n) => (inside ? n + 1 : 0));
           }
         );
         if (cancelled) sub.remove();
@@ -468,9 +573,10 @@ export default function CheckInScreen() {
 
     return () => {
       cancelled = true;
+      clearTimeout(noFixTimer);
       sub?.remove();
     };
-  }, [gpsMode, venueLat, venueLng, sessionKey]);
+  }, [gpsMode, venueLat, venueLng, sessionKey, radius]);
 
   // Auto check-in the moment the athlete enters the geofence
   useEffect(() => {
@@ -478,6 +584,7 @@ export default function CheckInScreen() {
       needsGeofence &&
       windowOpen &&
       insideGeofence &&
+      insideFixes >= AUTO_CHECK_IN_FIXES &&
       !alreadyIn &&
       athleteRecord &&
       sessionKey &&
@@ -486,7 +593,7 @@ export default function CheckInScreen() {
       autoAttemptedFor.current = sessionKey;
       checkInRef.current(true);
     }
-  }, [needsGeofence, windowOpen, insideGeofence, alreadyIn, athleteRecord, sessionKey]);
+  }, [needsGeofence, windowOpen, insideGeofence, insideFixes, alreadyIn, athleteRecord, sessionKey]);
 
   const handleCheckIn = async (auto = false) => {
     if (!upcomingSession) return;
@@ -509,13 +616,39 @@ export default function CheckInScreen() {
     }
 
     if (needsGeofence && !insideGeofence) {
-      Alert.alert(
-        'Outside Training Venue',
-        distance != null
-          ? `You are about ${Math.round(distance)}m from the venue. Move within ${radius}m to be marked present.`
-          : 'Your location could not be verified. Enable location services and try again.'
-      );
-      return;
+      // Automatic attempts stay quiet (it tries again as new fixes come in)
+      if (auto) return;
+      // Before saying "outside": a fresh GPS fix now, at the highest accuracy. The last fix
+      // can be an old or rough one; the athlete standing in the venue shouldn't be told
+      // they're outside because of it.
+      setCheckingLocation(true);
+      const fix = await getPreciseLocation({ maxWaitMs: 15_000 }).catch(() => null);
+      setCheckingLocation(false);
+      let dist = distance;
+      let acc = fixAccuracy;
+      if (fix && venueLat != null && venueLng != null) {
+        dist = distanceMeters(fix.latitude, fix.longitude, venueLat, venueLng);
+        acc = fix.accuracy;
+        setDistance(dist);
+        setFixAccuracy(acc);
+        setMyPos({ latitude: fix.latitude, longitude: fix.longitude });
+      }
+      const precise = acc == null || acc <= insideAccuracyM;
+      if (dist == null || dist > radius || !precise) {
+        Alert.alert(
+          'Outside Training Venue',
+          dist == null
+            ? 'Your location could not be verified. Enable location services and try again.'
+            : dist <= radius && !precise
+              ? `Your location is only accurate to about ${Math.round(acc ?? 0)}m, not enough to confirm you're inside the ${radius}m venue area. Step outside or near a window and try again.`
+              : `You are about ${Math.round(dist)}m from the venue. Move within ${radius}m to be marked present.` +
+                (dist > radius * 3
+                  ? "\n\nIf you are at the venue, its pin may be in the wrong place: ask your coach to check it on the session's map."
+                  : '')
+        );
+        return;
+      }
+      // Inside on the fresh fix: carry on with the check-in
     }
 
     // Only the athlete can check themselves in: face check against their profile picture
@@ -526,8 +659,9 @@ export default function CheckInScreen() {
       if (!auto) Alert.alert('Check-in Not Verified', owner.message);
       return;
     }
-    // This face check also covers starting the session (no second check at Start)
+    // This face check also covers starting the session (Start doesn't check again)
     await rememberVerifiedForSession(upcomingSession);
+    setFaceVerified(true);
 
     setAccepting(true);
     try {
@@ -543,46 +677,78 @@ export default function CheckInScreen() {
       );
       setPendingSync(!!res.pending);
 
-      if (res.success && res.session) {
-        setUpcomingSession(res.session);
-        // "Your session is starting" reminder at the start time, even with the app closed
-        scheduleSessionReminders(res.session).catch(() => undefined);
-
-        // Refresh device link
-        if (athleteRecord.userId) {
-          const link = await getActiveDeviceLink(athleteRecord.userId);
-          setDeviceLink(link);
-          // Watch home screen: this session's venue (or "At Home")
-          if (link?.watch_node_id) {
-            sendSessionInfoToWatch(link.watch_node_id, {
-              title: res.session.title,
-              venueName: res.session.venueName,
-              locationType: res.session.locationType,
-              date: res.session.date,
-              startTime: res.session.startTime,
-            }).catch(() => undefined);
-          }
-        }
-
-        Alert.alert(
-          auto ? 'Attendance Recorded ✓' : 'Check-in Confirmed! ✓',
-          `${auto ? 'You arrived within the venue geofence. ' : ''}${
-            res.pending
-              ? 'You appear to be offline, so your check-in (with its real arrival time) is saved on this phone and will sync to your Coach automatically once you have a connection.'
-              : `Your check-in has been registered with your Coach under ${athleteLabel(athleteRecord)}.`
-          }\n\n${
-            getSessionStartGate(res.session).canStart
-              ? 'The session has started — tap Start Session when your watch is ready.'
-              : `The session starts at ${fmtClock(getSessionStartGate(res.session).startsAt)}. Start Session unlocks then; you can check your watch now.`
-          }`,
-          getSessionStartGate(res.session).canStart
-            ? [
-                { text: 'Later', style: 'cancel' },
-                { text: 'Start Session', onPress: () => setShowWatchModal(true) },
-              ]
-            : [{ text: 'OK' }]
-        );
+      if (!res.success) {
+        autoAttemptedFor.current = null;
+        Alert.alert('Check-in Failed', res.message || 'Your check-in could not be saved. Please try again.');
+        return;
       }
+      // Saved (or queued offline), but the refreshed session didn't come back: e.g. a
+      // queued check-in, or a slow reload. Show this athlete as checked in all the same, so
+      // they aren't left with no confirmation and asked for another face check.
+      const session: DbSession = res.session ?? {
+        ...upcomingSession,
+        acceptedAthletes: [
+          ...(upcomingSession.acceptedAthletes ?? []).filter(
+            (a) => Number(a.athleteId) !== Number(athleteRecord.id)
+          ),
+          {
+            athleteId: athleteRecord.id,
+            athleteName: athleteRecord.fullName,
+            username: athleteRecord.username,
+            status: windowPhase === 'late' ? 'late' : 'accepted',
+            acceptedAt: new Date().toISOString(),
+          },
+        ],
+      };
+
+      setUpcomingSession(session);
+      // "Your session is starting" reminder at the start time, even with the app closed
+      scheduleSessionReminders(session).catch(() => undefined);
+
+      // Refresh device link. The check-in is already saved: a failure here (offline) must
+      // not turn its confirmation into an error
+      if (athleteRecord.userId) {
+        const link = await getActiveDeviceLink(athleteRecord.userId).catch(() => null);
+        if (link) setDeviceLink(link);
+        // Watch home screen: this session's venue (or "At Home")
+        if (link?.watch_node_id) {
+          // Face check just passed: hand the session to the watch, so the athlete can start
+          // it from the wrist at the start time (delivered when the watch is in range)
+          handSessionToWatch({
+            session,
+            athleteId: athleteRecord.id,
+            athleteName: athleteRecord.fullName,
+            jerseyNumber: athleteRecord.jerseyNumber,
+            watchName: link.watch_name,
+          }).catch(() => undefined);
+          sendSessionInfoToWatch(link.watch_node_id, {
+            title: session.title,
+            venueName: session.venueName,
+            locationType: session.locationType,
+            date: session.date,
+            startTime: session.startTime,
+          }).catch(() => undefined);
+        }
+      }
+
+      Alert.alert(
+        auto ? 'Attendance Recorded ✓' : 'Check-in Confirmed! ✓',
+        `${auto ? 'You arrived within the venue geofence. ' : ''}${
+          res.pending
+            ? 'You appear to be offline, so your check-in (with its real arrival time) is saved on this phone and will sync to your Coach automatically once you have a connection.'
+            : `Your check-in has been registered with your Coach under ${athleteLabel(athleteRecord)}.`
+        }\n\n${
+          getSessionStartGate(session).canStart
+            ? 'The session has started — tap Start Session when your watch is ready.'
+            : `The session starts at ${fmtClock(getSessionStartGate(session).startsAt)}. Start Session unlocks then; you can check your watch now.`
+        }`,
+        getSessionStartGate(session).canStart
+          ? [
+              { text: 'Later', style: 'cancel' },
+              { text: 'Start Session', onPress: () => setShowWatchModal(true) },
+            ]
+          : [{ text: 'OK' }]
+      );
     } catch (err: any) {
       autoAttemptedFor.current = null;
       Alert.alert('Error', err.message || 'Failed to check in for session.');
@@ -646,6 +812,7 @@ export default function CheckInScreen() {
     ? 'At Home'
     : upcomingSession?.venueName || 'Ormoc Training Venue';
 
+  const accText = fixAccuracy != null ? `, GPS ±${Math.round(fixAccuracy)} m` : '';
   // One line about where the athlete is, with a color that says "good / not yet / problem"
   const locationLine: { text: string; tone: Tone; icon: string } | null = !needsGeofence
     ? null
@@ -656,10 +823,18 @@ export default function CheckInScreen() {
       : locStatus === 'denied'
         ? { text: 'Turn on location to check in at the venue', tone: 'bad', icon: 'map-marker-off-outline' }
         : distance == null
-          ? { text: 'Finding your location…', tone: 'neutral', icon: 'crosshairs-gps' }
+          ? noFixYet
+            ? {
+                text: 'Can’t get a precise location. Step outside or near a window, and make sure location is set to high accuracy.',
+                tone: 'warn',
+                icon: 'crosshairs-question',
+              }
+            : { text: 'Finding your location…', tone: 'neutral', icon: 'crosshairs-gps' }
           : insideGeofence
-            ? { text: `You’re at the venue (${Math.round(distance)} m away)`, tone: 'good', icon: 'map-marker-check-outline' }
-            : { text: `${Math.round(distance)} m away. Get within ${radius} m to check in.`, tone: 'warn', icon: 'map-marker-distance' };
+            ? { text: `You’re at the venue (${Math.round(distance)} m away${accText})`, tone: 'good', icon: 'map-marker-check-outline' }
+            : distance <= radius && !fixPreciseEnough
+            ? { text: `Location not precise enough yet${accText}. Step outside or near a window.`, tone: 'warn', icon: 'crosshairs-question' }
+            : { text: `${Math.round(distance)} m away${accText}. Get within ${radius} m to check in.`, tone: 'warn', icon: 'map-marker-distance' };
 
   return (
     <SafeAreaView edges={['top']} style={[styles.safeArea, { backgroundColor: theme.colors.background }]}>
@@ -732,28 +907,54 @@ export default function CheckInScreen() {
                 </View>
               </View>
               {isAccepted ? (
-                <Button
-                  mode="text"
-                  compact
-                  textColor={theme.colors.error}
-                  onPress={handleCancelCheckIn}
-                  loading={cancelling}
-                  disabled={cancelling}
-                  style={{ alignSelf: 'flex-start', marginLeft: 44 }}
-                >
-                  Cancel check-in
-                </Button>
+                <>
+                  {faceVerified === false && (
+                    <>
+                      <Text variant="bodyMedium" style={{ color: theme.colors.error, marginTop: 12 }}>
+                        Verify your face to start training: it’s checked here, not at Start.
+                      </Text>
+                      <Button
+                        mode="contained"
+                        icon="face-recognition"
+                        onPress={handleVerifyFace}
+                        loading={verifyingFace}
+                        disabled={verifyingFace}
+                        contentStyle={{ height: 48 }}
+                        style={{ marginTop: 8 }}
+                      >
+                        {verifyingFace ? 'Verifying…' : 'Verify face'}
+                      </Button>
+                    </>
+                  )}
+                  <Button
+                    mode="text"
+                    compact
+                    textColor={theme.colors.error}
+                    onPress={handleCancelCheckIn}
+                    loading={cancelling}
+                    disabled={cancelling}
+                    style={{ alignSelf: 'flex-start', marginLeft: 44 }}
+                  >
+                    Cancel check-in
+                  </Button>
+                </>
               ) : (
                 <Button
                   mode="contained"
                   icon="map-marker-check-outline"
                   onPress={() => handleCheckIn(false)}
-                  loading={accepting}
-                  disabled={accepting || !windowOpen}
+                  loading={accepting || checkingLocation}
+                  disabled={accepting || checkingLocation || !windowOpen}
                   contentStyle={{ height: 48 }}
                   style={{ marginTop: 12 }}
                 >
-                  {accepting ? 'Checking in…' : windowPhase === 'late' ? 'Check in (late)' : 'Check in'}
+                  {checkingLocation
+                    ? 'Checking your location…'
+                    : accepting
+                      ? 'Checking in…'
+                      : windowPhase === 'late'
+                        ? 'Check in (late)'
+                        : 'Check in'}
                 </Button>
               )}
             </M3Card>

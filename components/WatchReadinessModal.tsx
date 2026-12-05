@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Alert,
   Animated,
   Easing,
   Platform,
@@ -27,21 +28,18 @@ import {
   isBluetoothReady,
   pingWatch,
   PingWatchResult,
+  reconnectWatchFresh,
   sendStartSessionToWatch,
   sendWearerIdentityToWatch,
   subscribeWatchLink,
   WatchLinkStatus,
 } from '@/lib/ble-manager';
 import { DbSession, formatCountdown, getSessionStartGate } from '@/lib/sessionService';
+import { handSessionToWatch, takeSessionBackFromWatch } from '@/lib/watchHandOver';
 import { cancelSessionReminders } from '@/lib/sessionReminders';
 import { trackingService } from '@/lib/trackingService';
 import { useNow } from '@/lib/useNow';
-import {
-  authenticateOwnerOnce,
-  rememberVerifiedForSession,
-  verifyWearer,
-  wasVerifiedForSession,
-} from '@/lib/wearerVerification';
+import { authenticateOwner, rememberVerifiedForSession, wasVerifiedForSession } from '@/lib/wearerVerification';
 
 type SessionSchedule =
   | (Pick<DbSession, 'date' | 'startTime' | 'endTime'> &
@@ -116,10 +114,15 @@ export default function WatchReadinessModal({
   const [pingResult, setPingResult] = useState<PingWatchResult | null>(null);
   const [pingError, setPingError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  // The session was handed to the watch: the athlete starts it from the wrist
+  const [handingOver, setHandingOver] = useState(false);
+  const [handedOver, setHandedOver] = useState(false);
 
   useEffect(() => {
     if (visible) {
       checkWatchReadiness();
+      // Already handed to the watch earlier (sheet reopened)
+      trackingService.getArmedRun().then((run) => setHandedOver(!!run)).catch(() => undefined);
 
       // Subtle pulse animation on watch icon
       Animated.loop(
@@ -180,6 +183,11 @@ export default function WatchReadinessModal({
         await updateDeviceLinkNodeId(userId, res.watchId, res.watchName);
         setDeviceLink((prev) => (prev ? { ...prev, watch_node_id: res.watchId } : null));
       }
+      // The watch answered: hand it the session so the athlete can start from the wrist
+      // (only when the face check for this session already passed, e.g. at check-in)
+      if (!handedOver && gate.reason !== 'ended' && (await wasVerifiedForSession(schedule))) {
+        await handOver();
+      }
     } catch (err: any) {
       setPingResult(null);
       setPingError(err?.message || 'Watch not responding. Ensure watch screen is active.');
@@ -225,85 +233,203 @@ export default function WatchReadinessModal({
     }
   };
 
+  /**
+   * The athlete proves it's them once per session. A face check that passed at check-in
+   * covers Start (no second camera check right before training). With no passed check for
+   * this session (checked in from Home, or on another phone), the face check runs here:
+   * the session never starts (or is handed to the watch) without one.
+   */
+  const ensureFaceVerified = async (why: string): Promise<boolean> => {
+    if (await wasVerifiedForSession(schedule)) return true;
+    setStatusMsg('Face check: verify it’s you…');
+    const owner = await authenticateOwner(why);
+    setStatusMsg(null);
+    if (!owner.ok) {
+      setPingError(owner.reason === 'cancelled' ? 'Face check cancelled. Verify your face to start.' : owner.message);
+      return false;
+    }
+    await rememberVerifiedForSession(schedule);
+    return true;
+  };
+
+  const startData = (sid: string) => ({
+    sid,
+    title: sessionTitle || 'Training Session',
+    drillCount: drillCount || drills?.length || 1,
+    totalDurationMinutes: totalDurationMinutes || 30,
+    drills: drills || [],
+    venueName: schedule?.venueName,
+    locationType: schedule?.locationType,
+    date: schedule?.date,
+    startTime: schedule?.startTime,
+  });
+
+  /**
+   * Sends START to the watch, connecting first if needed. Tried twice: a watch that was
+   * asleep often misses the first attempt (that's what made a ping seem required before
+   * Start). Returns false if the watch couldn't be reached.
+   */
+  const deliverStart = async (sid: string): Promise<boolean> => {
+    if (!deviceLink?.watch_node_id) return false;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        setStatusMsg(attempt === 0 ? 'Starting the session on your watch…' : 'Watch didn’t answer, trying again…');
+        await sendStartSessionToWatch(deviceLink.watch_node_id, startData(sid));
+        // Name and jersey on the watch screen, so the coach can see whose watch it is
+        await sendWearerIdentityToWatch(
+          { name: athleteName || 'Athlete', jersey: jerseyNumber ?? null },
+          deviceLink.watch_node_id
+        ).catch(() => undefined);
+        setStatusMsg(null);
+        return true;
+      } catch (err) {
+        console.warn(`Start not delivered to the watch (attempt ${attempt + 1}):`, err);
+        // The connection may be stale (watch app restarted): a new one for the second try
+        if (attempt === 0) {
+          setStatusMsg('Reconnecting to your watch…');
+          await reconnectWatchFresh(deviceLink.watch_node_id).catch(() => undefined);
+        }
+      }
+    }
+    setStatusMsg(null);
+    return false;
+  };
+
+  /** Starts the phone's run and opens the live screen. */
+  const beginRunOnPhone = (sid: string) => {
+    // Start a fresh run on the phone right away (clearing any earlier unfinished run)
+    // so the timer and data start in sync with the watch
+    // Tied to the scheduled session the athlete checked in to, so the result is saved to it
+    // (a placeholder run used to be attached to whichever session was next at upload time)
+    trackingService.startNewSession(
+      {
+        ...(schedule ?? {}),
+        id: schedule?.id ?? 'live_session',
+        title: sessionTitle || 'Training Session',
+        drills: drills || [],
+        totalDurationMinutes: totalDurationMinutes || 30,
+      } as any,
+      athleteId,
+      athleteName,
+      deviceLink?.watch_name || 'Wear OS Watch',
+      sid
+    );
+    trackingService.setVerifyStatus('verified', null);
+    setStartingSession(false);
+    onDismiss();
+    router.push('/athlete/live-tracking' as any);
+  };
+
+  // Pinging is optional: Start connects to the watch by itself
   const handleStartTracking = async () => {
     // Checked in early: tracking only starts at the scheduled time
     if (!getSessionStartGate(schedule).canStart) return;
     setStartingSession(true);
     setPingError(null);
-
-    // The athlete proves it's them once per session: the face check at check-in counts
-    // here too (and when Start is pressed again after an error), so no second check
-    if (!(await wasVerifiedForSession(schedule))) {
-      // Not verified yet (e.g. no check-in on this phone): phone next to the watch + face check.
-      // After an error, pressing Start again only retries the watch part (face kept 10 min).
-      setStatusMsg('Verifying it’s you wearing the watch…');
-      let verified = deviceLink?.watch_node_id
-        ? await verifyWearer({
-            watchNodeId: deviceLink.watch_node_id,
-            promptMessage: 'Verify it’s you before starting',
-            reuseRecentFace: true,
-          })
-        : await authenticateOwnerOnce('Verify it’s you before starting');
-      // Watch not reachable: the face check alone is still required
-      // A successful ping just now also proves the watch is right here: Bluetooth signal
-      // readings glitch on some phones, which shouldn't make the athlete verify again
-      const watchJustAnswered = !!pingResult;
-      if (!verified.ok && (verified.reason === 'watch_not_connected' || (verified.reason === 'phone_far' && watchJustAnswered))) {
-        verified = await authenticateOwnerOnce('Verify it’s you before starting');
-      }
-      setStatusMsg(null);
-      if (!verified.ok) {
-        setPingError(verified.message);
-        setStartingSession(false);
-        return;
-      }
-      await rememberVerifiedForSession(schedule);
+    if (!(await ensureFaceVerified('Verify it’s you to start this session'))) {
+      setStartingSession(false);
+      return;
+    }
+    // Starting here: no longer waiting on the watch
+    if (handedOver) {
+      await trackingService.clearArmedRun();
+      setHandedOver(false);
     }
     // Starting now: no "start your session" reminders for it any more
     cancelSessionReminders(schedule?.id).catch(() => undefined);
     // New id per run: the phone ignores watch packets that don't carry it
     const sid = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    try {
-      if (deviceLink?.watch_node_id) {
-        await sendStartSessionToWatch(deviceLink.watch_node_id, {
-          sid,
-          title: sessionTitle || 'Training Session',
-          drillCount: drillCount || drills?.length || 1,
-          totalDurationMinutes: totalDurationMinutes || 30,
-          drills: drills || [],
-          venueName: schedule?.venueName,
-          locationType: schedule?.locationType,
-          date: schedule?.date,
-          startTime: schedule?.startTime,
-        });
-        // Name and jersey on the watch screen, so the coach can see whose watch it is
-        await sendWearerIdentityToWatch(
-          { name: athleteName || 'Athlete', jersey: jerseyNumber ?? null },
-          deviceLink.watch_node_id
-        );
-      }
-    } catch (err) {
-      console.warn('Could not send live start session signal to watch:', err);
-    } finally {
-      // Start a fresh run on the phone right away (clearing any earlier unfinished run)
-      // so the timer and data start in sync with the watch
-      trackingService.startNewSession(
-        {
-          id: 'live_session',
-          title: sessionTitle || 'Training Session',
-          drills: drills || [],
-          totalDurationMinutes: totalDurationMinutes || 30,
-        } as any,
-        athleteId,
-        athleteName,
-        deviceLink?.watch_name || 'Wear OS Watch',
-        sid
-      );
-      trackingService.setVerifyStatus('verified', null);
-      setStartingSession(false);
-      onDismiss();
-      router.push('/athlete/live-tracking' as any);
+    if (!deviceLink?.watch_node_id || (await deliverStart(sid))) {
+      beginRunOnPhone(sid);
+      return;
     }
+    // Couldn't reach the watch: say so instead of starting a run the watch isn't part of
+    setStartingSession(false);
+    Alert.alert(
+      'Watch not reachable',
+      'Open SmartLit on the watch, wake its screen and keep it near the phone, then try again.',
+      [
+        { text: 'Start on phone only', style: 'destructive', onPress: () => beginRunOnPhone(sid) },
+        { text: 'Try again', onPress: () => handleStartTracking() },
+      ]
+    );
+  };
+
+  /**
+   * After a successful ping: hand the session to the watch. The athlete starts it from the
+   * wrist when it's time; the phone can stay on the bench (SmartLit open) and picks the run
+   * up when the watch reports it, or later from what the watch recorded.
+   */
+  /** Sends the session to the watch (face check already passed). */
+  const handOver = async () => {
+    if (!schedule) return;
+    await handSessionToWatch({
+      session: {
+        ...schedule,
+        title: sessionTitle || 'Training Session',
+        drills: (drills || []) as any,
+        totalDurationMinutes: totalDurationMinutes || 30,
+      },
+      athleteId,
+      athleteName,
+      jerseyNumber,
+      watchName: deviceLink?.watch_name,
+    });
+    setHandedOver(true);
+  };
+
+  // Hand-over given, taken back, or dropped by the watch (taken off): shown as it happens
+  useEffect(() => {
+    if (!visible) return;
+    return trackingService.subscribeArmed(() => {
+      trackingService.getArmedRun().then((run) => setHandedOver(!!run)).catch(() => undefined);
+    });
+  }, [visible]);
+
+  // Connected by itself (no ping needed): hand the session over as soon as the watch is in
+  // reach, when this session's face check already passed and the watch hasn't dropped one
+  const watchReachable = linkStatus === 'connected' || !!pingResult?.success;
+  useEffect(() => {
+    if (!visible || !watchReachable || handedOver || handingOver || gate.reason === 'ended') return;
+    if (trackingService.wasHandOverDropped()) return;
+    let cancelled = false;
+    wasVerifiedForSession(schedule).then((ok) => {
+      if (ok && !cancelled) handOver().catch(() => undefined);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [visible, watchReachable, handedOver]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleHandOver = async () => {
+    if (!deviceLink?.watch_node_id || gate.reason === 'ended') return;
+    setHandingOver(true);
+    setPingError(null);
+    try {
+      // The watch dropped the last hand-over (taken off the wrist): verify the wearer again
+      if (trackingService.wasHandOverDropped()) {
+        setStatusMsg('Face check: verify it’s you…');
+        const owner = await authenticateOwner('Verify it’s you to hand the session to your watch');
+        setStatusMsg(null);
+        if (!owner.ok) {
+          setPingError(owner.reason === 'cancelled' ? 'Face check cancelled.' : owner.message);
+          return;
+        }
+      } else if (!(await ensureFaceVerified('Verify it’s you to hand the session to your watch'))) return;
+      setStatusMsg('Sending the session to your watch…');
+      await handOver();
+      setStatusMsg(null);
+    } catch (err: any) {
+      setStatusMsg(null);
+      setPingError(`Couldn’t hand the session to the watch: ${err?.message || 'not reachable'}. Ping again, then retry.`);
+    } finally {
+      setHandingOver(false);
+    }
+  };
+
+  const handleTakeBack = async () => {
+    setHandedOver(false);
+    await takeSessionBackFromWatch();
   };
 
   return (
@@ -512,7 +638,7 @@ export default function WatchReadinessModal({
                   >
                     {statusMsg ||
                       pingError ||
-                      'Ping the nearby watch to test communication and buzz the wrist before starting.'}
+                      'Optional: ping to check the watch answers (it buzzes). After a ping you can start the session from the watch.'}
                   </Text>
                 </View>
 
@@ -548,6 +674,49 @@ export default function WatchReadinessModal({
                 </View>
               )}
             </Surface>
+
+            {/* ─── Start from the watch (after a successful ping) ─── */}
+            {handedOver ? (
+              <Surface
+                style={[styles.pingCard, { backgroundColor: '#F0FDF4', borderColor: '#86EFAC' }]}
+                elevation={0}
+              >
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <Icon source="watch-import" size={18} color="#16A34A" />
+                  <Text variant="labelMedium" style={{ fontWeight: '700', color: '#15803D' }}>
+                    Handed to your watch ✓
+                  </Text>
+                </View>
+                <Text variant="bodySmall" style={{ color: '#166534', marginTop: 3, lineHeight: 16 }}>
+                  Start the session from the watch{gate.reason === 'early' && gate.startsAt ? ` at ${fmtClock(gate.startsAt)}` : ''}.
+                  You can leave the phone on the bench with SmartLit open. Taking the watch off before
+                  you start cancels it.
+                </Text>
+                <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+                  <Button mode="contained" compact onPress={onDismiss} labelStyle={{ fontSize: 12, fontWeight: '700' }}>
+                    Done
+                  </Button>
+                  <Button mode="text" compact onPress={handleTakeBack} labelStyle={{ fontSize: 12 }}>
+                    Take back
+                  </Button>
+                </View>
+              </Surface>
+            ) : (
+              watchReachable &&
+              gate.reason !== 'ended' && (
+                <Button
+                  mode="contained-tonal"
+                  icon="watch-import"
+                  onPress={handleHandOver}
+                  loading={handingOver}
+                  disabled={handingOver || startingSession}
+                  contentStyle={{ height: 44 }}
+                  labelStyle={{ fontWeight: '700' }}
+                >
+                  Start from the watch instead
+                </Button>
+              )
+            )}
 
             {/* Preparation Checklist */}
             <View style={styles.instructionsBox}>
@@ -778,7 +947,12 @@ export function WatchTrackingCard({
         <Button
           mode="contained"
           icon="play"
-          onPress={onLiveTrackingPress || (() => router.push('/athlete/live-tracking' as any))}
+          onPress={
+            onLiveTrackingPress ||
+            (() =>
+              // A running session reopens; a new one goes through Start (face check first)
+              trackingService.getState().isActive ? router.push('/athlete/live-tracking' as any) : onVerifyPress())
+          }
           disabled={!gate.canStart}
           contentStyle={{ height: 44 }}
         >

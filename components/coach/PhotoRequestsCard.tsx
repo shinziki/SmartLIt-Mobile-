@@ -10,7 +10,14 @@ import { getPendingPhotoRequests, PhotoChangeRequest, reviewPhotoRequest } from 
  * compare with, so the coach checks the new one shows the same athlete before approving.
  * Renders nothing when there are none. `refreshKey` reloads the list.
  */
-export default function PhotoRequestsCard({ refreshKey }: { refreshKey?: number }) {
+export default function PhotoRequestsCard({
+  refreshKey,
+  onReviewed,
+}: {
+  refreshKey?: number;
+  /** A request was approved or declined (the athlete's picture may have changed) */
+  onReviewed?: () => void;
+}) {
   const theme = useTheme();
   const [requests, setRequests] = useState<PhotoChangeRequest[]>([]);
   const [busyId, setBusyId] = useState<number | null>(null);
@@ -25,6 +32,7 @@ export default function PhotoRequestsCard({ refreshKey }: { refreshKey?: number 
     try {
       await reviewPhotoRequest(req.id, approve);
       setRequests((list) => list.filter((r) => r.id !== req.id));
+      onReviewed?.();
     } catch (err: any) {
       Alert.alert('Could not save', err?.message || 'Please try again.');
     } finally {

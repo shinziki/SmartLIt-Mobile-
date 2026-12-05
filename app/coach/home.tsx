@@ -1,20 +1,24 @@
 import { formatDrillTarget } from '@/lib/drillTargets';
 import React, { useCallback, useState } from 'react';
 import { RefreshControl, StyleSheet, View } from 'react-native';
-import { Avatar, Icon, Text, TouchableRipple, useTheme } from 'react-native-paper';
+import { Avatar, Icon, ProgressBar, Text, TouchableRipple, useTheme } from 'react-native-paper';
 import GrowBar from '@/components/ui/GrowBar';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { RevealScrollView } from '@/components/ui/Reveal';
 import { useFocusEffect } from '@react-navigation/native';
 import { useRouter } from 'expo-router';
+import TeamSwitcher from '@/components/coach/TeamSwitcher';
+import { openAthleteDetail } from '@/lib/athleteDetailModal';
+import { useActiveTeamChange, useLatestRequest } from '@/lib/coachTeams';
 
 import DetailSheet, { DetailContent, DetailRow, DetailSection } from '@/components/DetailSheet';
-import { Banner, EmptyState, Initials, ListGroup, ListRow, M3Card, Meta, SectionHeader, StatTile, TileGrid, Tone } from '@/components/ui/m3';
+import { Banner, EmptyState, ListGroup, ListRow, M3Card, Meta, SectionHeader, StatTile, TileGrid, Tone } from '@/components/ui/m3';
 import LiveMonitorCard from '@/components/coach/LiveMonitorCard';
 import { FatiguePill, READINESS_COLORS } from '@/components/coach/readiness';
 import { AthleteSummary, getTeamOverview, Readiness, TeamOverview } from '@/lib/coachService';
 import { checkCoachAlerts } from '@/lib/trainingAlerts';
-import { getCachedCoachPhotoUrl, getCoachPhotoUrl } from '@/lib/profilePhoto';
+import { getAthletePhotoUrls, getCachedCoachPhotoUrl, getCoachPhotoUrl } from '@/lib/profilePhoto';
+import AthleteAvatar from '@/components/coach/AthleteAvatar';
 import {
   DbSession,
   getCurrentCoachRecord,
@@ -39,6 +43,8 @@ export default function CoachHomeScreen() {
 
   const [coachName, setCoachName] = useState('Coach');
   const [photoUrl, setPhotoUrl] = useState<string | null>(null);
+  // Athletes' profile pictures, by athlete id (same as the Athletes tab)
+  const [athletePhotos, setAthletePhotos] = useState<Map<number, string>>(new Map());
   const [nextSession, setNextSession] = useState<DbSession | null>(null);
   const [overview, setOverview] = useState<TeamOverview | null>(null);
   // The card whose details are open
@@ -46,8 +52,12 @@ export default function CoachHomeScreen() {
   const [refreshing, setRefreshing] = useState(false);
   // Reloads the live monitor on focus / pull to refresh
   const [liveKey, setLiveKey] = useState(0);
+  // Another team was picked: its data is on the way (the old team's is cleared)
+  const [switchingTeam, setSwitchingTeam] = useState(false);
+  const beginRequest = useLatestRequest();
 
   const loadDashboardData = useCallback(async (isRefresh = false) => {
+    const isLatest = beginRequest();
     setLiveKey((k) => k + 1);
     try {
       const loadCoachName = async () => {
@@ -59,6 +69,7 @@ export default function CoachHomeScreen() {
       // (works without a verified Auth login too, see getCoachPhotoUrl)
       getCachedCoachPhotoUrl().then((cached) => cached && setPhotoUrl((cur) => cur ?? cached));
       getCoachPhotoUrl().then(setPhotoUrl).catch(() => undefined);
+      getAthletePhotoUrls().then(setAthletePhotos).catch(() => undefined);
 
       // All dashboard sections load in parallel instead of one after another
       const [, allSessions, teamOverview] = await Promise.all([
@@ -66,6 +77,9 @@ export default function CoachHomeScreen() {
         getUpcomingSessions({ force: isRefresh }),
         getTeamOverview(),
       ]);
+
+      // A newer load (another team picked meanwhile) wins
+      if (!isLatest()) return;
 
       // Same pick as getLatestUpcomingSession, without fetching the sessions twice
       setNextSession(allSessions.find((s) => !isSessionEnded(s)) ?? null);
@@ -76,15 +90,26 @@ export default function CoachHomeScreen() {
     } catch (err) {
       console.warn('Error loading coach dashboard data:', err);
     } finally {
-      setRefreshing(false);
+      if (isLatest()) {
+        setRefreshing(false);
+        setSwitchingTeam(false);
+      }
     }
-  }, []);
+  }, [beginRequest]);
 
   useFocusEffect(
     useCallback(() => {
       loadDashboardData();
     }, [loadDashboardData])
   );
+
+  // Another team picked (here or on any coach screen): show its data right away
+  useActiveTeamChange(() => {
+    setOverview(null);
+    setNextSession(null);
+    setSwitchingTeam(true);
+    loadDashboardData(true);
+  });
 
   const total = overview?.athletes.length ?? 0;
   const counts = overview?.readinessCounts;
@@ -155,11 +180,13 @@ export default function CoachHomeScreen() {
   // ─── Card details ───
   const athletes = overview?.athletes ?? [];
   const openAthlete = (a: AthleteSummary) => () => {
+    // From a card's details sheet: let it close first, then the athlete's pop-up opens
+    const fromSheet = detail != null;
     setDetail(null);
-    router.push({
-      pathname: '/coach/athlete-detail',
-      params: { id: String(a.id), name: a.fullName, jersey: a.jerseyNumber ?? '' },
-    } as any);
+    const show = () =>
+      openAthleteDetail({ id: a.id, name: a.fullName, jersey: a.jerseyNumber, photo: athletePhotos.get(a.id) });
+    if (fromSheet) setTimeout(show, 350);
+    else show();
   };
   const who = (a: AthleteSummary) => `${a.jerseyNumber ? `#${a.jerseyNumber} ` : ''}${a.fullName}`;
   const READINESS_LABEL: Record<Readiness, string> = {
@@ -301,7 +328,6 @@ export default function CoachHomeScreen() {
         title: 'Details',
         rows: [
           { label: 'Location', value: sess.locationType === 'at_home' ? 'At home' : sess.venueName || 'Venue', icon: 'map-marker-outline' },
-          { label: 'Type', value: String(sess.sessionType ?? '—'), icon: 'tag-outline' },
           { label: 'Planned', value: `${sess.drills.length} drills · ${sess.totalDurationMinutes} min`, icon: 'clock-outline' },
           ...(sess.geofenceRadius && sess.locationType !== 'at_home'
             ? [{ label: 'Venue area', value: `${sess.geofenceRadius} m radius`, icon: 'map-marker-radius-outline' }]
@@ -403,14 +429,22 @@ export default function CoachHomeScreen() {
           </TouchableRipple>
         </View>
 
+        {/* ─── Team being shown (a coach can run several) ─── */}
+        <View style={styles.teamRow}>
+          <TeamSwitcher />
+        </View>
+        {switchingTeam && (
+          <ProgressBar indeterminate color={theme.colors.primary} style={styles.teamProgress} />
+        )}
+
         {/* ─── New coach: nothing yet ─── */}
         {overview && total === 0 && (
           <M3Card variant="outlined">
             <EmptyState
               icon="account-group-outline"
               title="Welcome to SmartLit"
-              body="Athletes appear here once they register. Start by scheduling a session for your team."
-              action={{ label: 'Schedule a session', icon: 'calendar-plus', onPress: () => router.push('/coach/add-session' as any) }}
+              body="Athletes appear here once they join with your team's code. Share it from Teams & codes."
+              action={{ label: 'Share team code', icon: 'share-variant', onPress: () => router.push('/coach/teams' as any) }}
               style={{ paddingVertical: 8 }}
             />
           </M3Card>
@@ -427,7 +461,7 @@ export default function CoachHomeScreen() {
                     key={a.id}
                     title={who(a)}
                     subtitle={reason}
-                    left={<Initials name={a.fullName} tone={tone} />}
+                    left={<AthleteAvatar name={a.fullName} photo={athletePhotos.get(a.id)} tone={tone} />}
                     onPress={openAthlete(a)}
                   />
                 ))}
@@ -544,7 +578,7 @@ export default function CoachHomeScreen() {
                   key={a.id}
                   title={who(a)}
                   subtitle={a.fatigue.recommendation}
-                  left={<Initials name={a.fullName} />}
+                  left={<AthleteAvatar name={a.fullName} photo={athletePhotos.get(a.id)} />}
                   right={<FatiguePill fatigue={a.fatigue} />}
                   onPress={openAthlete(a)}
                   chevron={false}
@@ -567,6 +601,8 @@ const STAT_META: Record<string, { label: string; icon: string }> = {
 };
 
 const styles = StyleSheet.create({
+  teamRow: { flexDirection: 'row', marginTop: -4, marginBottom: 8 },
+  teamProgress: { borderRadius: 2, marginBottom: 8 },
   safeArea: { flex: 1 },
   content: { padding: 16, paddingBottom: 32, gap: 12 },
   header: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 4 },

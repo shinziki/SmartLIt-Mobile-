@@ -1,5 +1,6 @@
 import { getAthleteRealNames, realNameOr } from './athleteNames';
 import { supabase } from './supabase';
+import { getActiveTeamId } from './coachTeams';
 import { computeWorkload } from './workload';
 import { FatigueResult, computeFatigue, hrRecoveryOf } from './fatigue';
 
@@ -90,19 +91,28 @@ function isMissingJerseyColumn(error: { code?: string; message?: string } | null
  * column doesn't exist, so the roster still loads (without numbers) instead of failing.
  */
 async function selectAthletes(columns: string) {
+  // One team at a time: the team the coach is looking at
+  const teamId = await getActiveTeamId();
+  if (teamId == null) return { data: [] as any[], error: null };
   // team / position: supabase_athlete_profile.sql
-  const full = await supabase.from('tbl_athletes').select(`${columns}, jersey_number, team, position`);
+  const full = await supabase
+    .from('tbl_athletes')
+    .select(`${columns}, jersey_number, team, position`)
+    .eq('team_id', teamId);
   if (!full.error) return full;
-  const res = await supabase.from('tbl_athletes').select(`${columns}, jersey_number`);
+  const res = await supabase.from('tbl_athletes').select(`${columns}, jersey_number`).eq('team_id', teamId);
   if (!isMissingJerseyColumn(res.error)) return res;
-  return supabase.from('tbl_athletes').select(columns);
+  return supabase.from('tbl_athletes').select(columns).eq('team_id', teamId);
 }
 
-/** Numbers already taken, keyed by number, so a coach can see who holds which. */
+/** Numbers already taken on the active team, keyed by number, so a coach can see who holds which. */
 export async function getTakenJerseyNumbers(): Promise<Map<string, { athleteId: number; name: string }>> {
+  const teamId = await getActiveTeamId();
+  if (teamId == null) return new Map();
   const { data, error } = await supabase
     .from('tbl_athletes')
     .select('id, firstName, lastName, username, jersey_number')
+    .eq('team_id', teamId)
     .not('jersey_number', 'is', null);
   if (error) {
     if (isMissingJerseyColumn(error)) return new Map();
@@ -174,8 +184,12 @@ export async function getTeamOverview(): Promise<TeamOverview> {
 
   if (athRes.error) throw athRes.error;
   const athleteRows = athRes.data ?? [];
+  // Only this team's athletes (the coach may run several teams).
   // Metrics table may not exist yet — degrade gracefully.
-  const metricRows = metRes.error ? [] : metRes.data ?? [];
+  const teamAthleteIds = new Set(athleteRows.map((a: any) => Number(a.id)));
+  const metricRows = (metRes.error ? [] : metRes.data ?? []).filter((m: any) =>
+    teamAthleteIds.has(Number(m.athlete_id))
+  );
 
   const byAthlete = new Map<number, typeof metricRows>();
   for (const m of metricRows) {
@@ -258,9 +272,11 @@ export async function getTeamOverview(): Promise<TeamOverview> {
   let attendanceDelta: number | null = null;
   try {
     const todayStr = formatDbDate(new Date(now));
+    const teamId = await getActiveTeamId();
     const { data: sessions } = await supabase
       .from('tbl_sessions')
       .select('id, date')
+      .eq('team_id', teamId ?? -1)
       .gte('date', formatDbDate(new Date(now - 14 * DAY)))
       .lte('date', todayStr);
     const total = athletes.length;

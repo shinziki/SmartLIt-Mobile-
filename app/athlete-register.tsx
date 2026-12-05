@@ -1,11 +1,21 @@
 import PasswordRequirements from '@/components/PasswordRequirements';
+import { consentStatements, PrivacyNoticeSections } from '@/components/PrivacyConsentScreen';
+import { recordConsent } from '@/lib/privacyConsent';
 import { getPasswordError } from '@/lib/passwordValidation';
 import { hasPrivacySchema, PRIVACY_SCHEMA_MISSING_MESSAGE } from '@/lib/accountLookup';
 import { emailHash, hashPassword, maskEmail, maskName } from '@/lib/privacy';
 import { supabase } from '@/lib/supabase';
+import {
+    formatJoinCode,
+    isCompleteJoinCode,
+    joinTeam,
+    teamForCode,
+    teamProblemMessage,
+    type Team,
+} from '@/lib/teams';
 import DateTimePicker, { DateTimePickerEvent } from '@react-native-community/datetimepicker';
 import { useRouter } from 'expo-router';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
     Alert,
     KeyboardAvoidingView,
@@ -19,6 +29,8 @@ import {
     Avatar,
     IconButton,
     Button,
+    Checkbox,
+    HelperText,
     Menu,
     Modal,
     Portal,
@@ -54,6 +66,28 @@ export default function AthleteRegisterScreen() {
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState('');
     const [snackbarVisible, setSnackbarVisible] = useState(false);
+    // Team code from the coach: checked as soon as all 6 characters are in
+    const [teamCode, setTeamCode] = useState('');
+    const [codeTeam, setCodeTeam] = useState<Team | null>(null);
+    const [codeMessage, setCodeMessage] = useState('');
+    const [checkingCode, setCheckingCode] = useState(false);
+    const latestCode = useRef('');
+
+    const handleTeamCodeChange = async (value: string) => {
+        const formatted = formatJoinCode(value);
+        latestCode.current = formatted;
+        setTeamCode(formatted);
+        setCodeTeam(null);
+        setCodeMessage('');
+        if (!isCompleteJoinCode(formatted)) return;
+        setCheckingCode(true);
+        const { team, problem } = await teamForCode(formatted);
+        setCheckingCode(false);
+        // Ignore a slow answer for a code that has since been edited
+        if (latestCode.current !== formatted) return;
+        setCodeTeam(team);
+        setCodeMessage(problem ? teamProblemMessage(problem) : '');
+    };
 
     const handleDateChange = (event: DateTimePickerEvent, selectedDate?: Date) => {
         if (Platform.OS === 'android') {
@@ -74,7 +108,19 @@ export default function AthleteRegisterScreen() {
         })
         : '';
 
+    // Privacy & data consent (RA 10173): a new athlete agrees before the account is made,
+    // as coaches do (coach-register.tsx); first sign-in then doesn't ask again
+    const consentText = consentStatements('athlete');
+    const [noticeVisible, setNoticeVisible] = useState(false);
+    const [agreeConsent, setAgreeConsent] = useState(false);
+    const [agreeAdult, setAgreeAdult] = useState(false);
+
     const handleRegister = async () => {
+        if (!agreeConsent || !agreeAdult) {
+            setError('Please read the privacy notice and tick both boxes to continue.');
+            setSnackbarVisible(true);
+            return;
+        }
         const cleanEmail = email.trim().toLowerCase();
         const emailRegex = /^[^\s@]+@evsu\.edu\.ph$/;
 
@@ -87,6 +133,12 @@ export default function AthleteRegisterScreen() {
         // Validate required fields
         if (!firstName.trim() || !lastName.trim() || !username.trim() || !password.trim()) {
             setError('Please fill in all required fields.');
+            setSnackbarVisible(true);
+            return;
+        }
+
+        if (!isCompleteJoinCode(teamCode)) {
+            setError('Enter the 6-character team code from your coach.');
             setSnackbarVisible(true);
             return;
         }
@@ -120,6 +172,15 @@ export default function AthleteRegisterScreen() {
         setError('');
 
         try {
+            // The team code must be valid before an account is created for it
+            const codeCheck = await teamForCode(teamCode);
+            if (!codeCheck.team) {
+                setError(teamProblemMessage(codeCheck.problem ?? 'invalid_code'));
+                setSnackbarVisible(true);
+                setLoading(false);
+                return;
+            }
+
             // Format birthdate as YYYY-MM-DD for storage
             const birthdateStr = birthDate.toISOString().split('T')[0];
 
@@ -156,6 +217,22 @@ export default function AthleteRegisterScreen() {
                 return;
             }
 
+            // Saving the profile needs a signed-in session (the tables only accept their own
+            // account's row). Sign-up returns one unless email confirmation is switched on;
+            // accounts are confirmed automatically (supabase_login_sync.sql), so sign in then.
+            if (!authData.session) {
+                const { error: sessionError } = await supabase.auth.signInWithPassword({
+                    email: cleanEmail,
+                    password,
+                });
+                if (sessionError) {
+                    setError(`Your account was created but could not be opened: ${sessionError.message}`);
+                    setSnackbarVisible(true);
+                    setLoading(false);
+                    return;
+                }
+            }
+
             // Insert profile data into tbl_athletes. Names and email are stored masked
             // (the real values live in Supabase Auth) and the password only as a hash.
             const passwordHash = hashPassword(password);
@@ -182,9 +259,24 @@ export default function AthleteRegisterScreen() {
                 return;
             }
 
+            // The consent given above, kept under the new account so the notice isn't asked
+            // again at first sign-in (uploaded now: the athlete is signed in)
+            const { data: sessionData } = await supabase.auth.getSession();
+            const consentUserId = sessionData.session?.user?.id ?? authData.user?.id;
+            if (consentUserId) {
+                await recordConsent(consentUserId, true, 'athlete').catch(() => undefined);
+            }
+
+            // Join the team. If this fails (e.g. the coach just changed the code), the
+            // account still works: the app asks for a team code after signing in.
+            const joined = await joinTeam(teamCode);
+            const teamLine = joined.team
+                ? `You're on ${joined.team.name}.`
+                : `${teamProblemMessage(joined.problem ?? 'unknown')} You can enter a team code after signing in.`;
+
             Alert.alert(
                 'Registration Successful',
-                'You have been successfully registered as an athlete! You can now sign in.',
+                `You have been successfully registered as an athlete! ${teamLine} You can now sign in.`,
                 [{ text: 'OK', onPress: () => router.push('/athlete-sign-in') }]
             );
         } catch (err: any) {
@@ -233,6 +325,35 @@ export default function AthleteRegisterScreen() {
                         >
                             You’ll use these to sign in as an athlete
                         </Text>
+
+                        {/* Team code (from the coach) */}
+                        <TextInput
+                            mode="outlined"
+                            label="Team code"
+                            placeholder="ABC-123"
+                            value={teamCode}
+                            onChangeText={handleTeamCodeChange}
+                            autoCapitalize="characters"
+                            autoCorrect={false}
+                            maxLength={7}
+                            left={<TextInput.Icon icon="account-group-outline" />}
+                            right={checkingCode ? <TextInput.Icon icon="timer-sand" /> : codeTeam ? <TextInput.Icon icon="check-circle" color={theme.colors.primary} /> : undefined}
+                            style={styles.input}
+                            outlineStyle={styles.inputOutline}
+                            error={!!codeMessage}
+                            disabled={loading}
+                        />
+                        <HelperText
+                            type={codeMessage ? 'error' : 'info'}
+                            visible
+                            style={styles.teamHelper}
+                        >
+                            {codeMessage
+                                ? codeMessage
+                                : codeTeam
+                                    ? `Team: ${codeTeam.name}`
+                                    : 'Ask your coach for your team code.'}
+                        </HelperText>
 
                         {/* First Name Input */}
                         <TextInput
@@ -461,6 +582,75 @@ export default function AthleteRegisterScreen() {
                             disabled={loading}
                         />
 
+                        {/* Privacy & data consent */}
+                        <View style={[styles.consentBox, { borderColor: theme.colors.outlineVariant }]}>
+                            <Text variant="titleSmall" style={{ fontWeight: '800', color: theme.colors.onSurface }}>
+                                Privacy & data consent
+                            </Text>
+                            <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant, marginTop: 4 }}>
+                                SmartLit records your training data and location during sessions. Please read how it
+                                is handled (RA 10173, Data Privacy Act).
+                            </Text>
+                            <Button
+                                mode="outlined"
+                                icon="shield-lock-outline"
+                                onPress={() => setNoticeVisible(true)}
+                                style={{ marginTop: 10, borderRadius: 12 }}
+                                disabled={loading}
+                            >
+                                Read the privacy notice
+                            </Button>
+                            <Pressable style={styles.consentRow} onPress={() => setAgreeConsent((v) => !v)} disabled={loading}>
+                                <Checkbox.Android
+                                    status={agreeConsent ? 'checked' : 'unchecked'}
+                                    onPress={() => setAgreeConsent((v) => !v)}
+                                    disabled={loading}
+                                />
+                                <Text variant="bodySmall" style={[styles.consentText, { color: theme.colors.onSurface }]}>
+                                    {consentText.agree}
+                                </Text>
+                            </Pressable>
+                            <Pressable style={styles.consentRow} onPress={() => setAgreeAdult((v) => !v)} disabled={loading}>
+                                <Checkbox.Android
+                                    status={agreeAdult ? 'checked' : 'unchecked'}
+                                    onPress={() => setAgreeAdult((v) => !v)}
+                                    disabled={loading}
+                                />
+                                <Text variant="bodySmall" style={[styles.consentText, { color: theme.colors.onSurface }]}>
+                                    {consentText.second}
+                                </Text>
+                            </Pressable>
+                        </View>
+
+                        <Portal>
+                            <Modal
+                                visible={noticeVisible}
+                                onDismiss={() => setNoticeVisible(false)}
+                                contentContainerStyle={[styles.noticeModal, { backgroundColor: theme.colors.background }]}
+                            >
+                                <Text variant="titleLarge" style={{ fontWeight: '800', color: theme.colors.onSurface, marginBottom: 8 }}>
+                                    Your privacy
+                                </Text>
+                                <ScrollView style={{ flexGrow: 0 }}>
+                                    <PrivacyNoticeSections role="athlete" />
+                                </ScrollView>
+                                <Button
+                                    mode="contained"
+                                    onPress={() => {
+                                        // The 18+ / guardian statement stays a separate, explicit tick
+                                        setNoticeVisible(false);
+                                        setAgreeConsent(true);
+                                    }}
+                                    style={{ marginTop: 12, borderRadius: 12 }}
+                                >
+                                    I have read this and agree
+                                </Button>
+                                <Button mode="text" onPress={() => setNoticeVisible(false)}>
+                                    Close
+                                </Button>
+                            </Modal>
+                        </Portal>
+
                         {/* Create Account Button */}
                         <Button
                             mode="contained"
@@ -469,7 +659,7 @@ export default function AthleteRegisterScreen() {
                             contentStyle={styles.signInButtonContent}
                             labelStyle={styles.signInButtonLabel}
                             loading={loading}
-                            disabled={loading}
+                            disabled={loading || !agreeConsent || !agreeAdult}
                         >
                             Create Account
                         </Button>
@@ -566,6 +756,10 @@ const styles = StyleSheet.create({
     },
 
     // ─── Sign In Button ───
+    teamHelper: {
+        marginTop: -8,
+        marginBottom: 4,
+    },
     signInButton: {
         borderRadius: 24,
         marginBottom: 20,
@@ -577,6 +771,30 @@ const styles = StyleSheet.create({
         fontSize: 16,
         fontWeight: '600',
         letterSpacing: 0.5,
+    },
+
+    // ─── Privacy consent ───
+    consentBox: {
+        borderWidth: 1,
+        borderRadius: 14,
+        padding: 12,
+        marginTop: 8,
+        marginBottom: 16,
+    },
+    consentRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        marginTop: 6,
+        paddingRight: 8,
+    },
+    consentText: {
+        flex: 1,
+    },
+    noticeModal: {
+        margin: 16,
+        padding: 16,
+        borderRadius: 18,
+        maxHeight: '85%',
     },
 
     // ─── Modal & Menu ───

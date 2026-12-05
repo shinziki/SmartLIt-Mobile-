@@ -32,9 +32,7 @@
         "android.permission.USE_EXACT_ALARM",
         "android.permission.POST_NOTIFICATIONS"
       ],
-      "blockedPermissions": [
-        "android.permission.RECORD_AUDIO"
-      ]
+      "blockedPermissions": ["android.permission.RECORD_AUDIO"]
     },
     "web": {
       "output": "static",
@@ -61,9 +59,7 @@
         "react-native-ble-plx",
         {
           "isBackgroundEnabled": false,
-          "modes": [
-            "central"
-          ],
+          "modes": ["central"],
           "bluetoothAlwaysPermission": "Allow SmartLit to connect to your Wear OS smartwatch"
         }
       ],
@@ -90,7 +86,7 @@
     "extra": {
       "router": {},
       "eas": {
-        "projectId": "d402634e-bc03-4cc9-9ba9-13581b38062d"
+        "projectId": "d4bebc0d-a2b6-4cf3-b33b-3872fe7f4c58"
       }
     }
   }

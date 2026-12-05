@@ -116,7 +116,11 @@ function utf8Bytes(text: string): Uint8Array {
 }
 
 export function sha256Hex(text: string): string {
-  const bytes = utf8Bytes(text);
+  return sha256HexOfBytes(utf8Bytes(text));
+}
+
+/** SHA-256 of raw bytes, as hex (e.g. to check a downloaded file). */
+export function sha256HexOfBytes(bytes: Uint8Array): string {
   const bitLen = bytes.length * 8;
   const padded = new Uint8Array(((bytes.length + 9 + 63) >> 6) << 6);
   padded.set(bytes);

@@ -1,5 +1,4 @@
 import * as Location from 'expo-location';
-import { ORIENTATION_INFO, liveOrientation } from '@/lib/orientation';
 import * as Speech from 'expo-speech';
 import { useIsFocused } from '@react-navigation/native';
 import { useRouter } from 'expo-router';
@@ -22,7 +21,6 @@ import {
   Divider,
   Icon,
   IconButton,
-  ProgressBar,
   Surface,
   Text,
   useTheme
@@ -30,24 +28,22 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { getCategoryConfig } from '@/components/DrillsEditor';
+import LiveSessionView, { liveViewDataOf } from '@/components/LiveSessionView';
 import WearerLockOverlay from '@/components/WearerLockOverlay';
 import {
-  METRIC_DEFINITIONS,
   MetricType,
-  DRILL_CATEGORIES,
-  REGIME_DEFAULT_METRICS,
-  REGIME_GUIDES,
   normalizeCategory,
   getDrillTargetMetrics,
 } from '@/constants/regimes';
 import { GEOFENCE_WARN_CMD } from '@/constants/ble';
-import { SENSOR_PROFILES, resolveSensorProfile } from '@/constants/sensorProfiles';
 import {
   pingWatch,
   sendActiveWorkoutToWatch,
   sendSessionControlCommand,
   sendSessionEndToWatch,
   sendSessionPauseToWatch,
+  sendSessionRestToWatch,
+  sendSetDoneToWatch,
   sendRejoinSessionToWatch,
   sendSessionResumeToWatch,
   startLiveTelemetrySubscription,
@@ -59,6 +55,7 @@ import { wearerGuard } from '@/lib/wearerVerification';
 import {
   getCurrentAthleteRecord,
   getNextSessionForAthlete,
+  hasAthleteAccepted,
   subscribeSyncStatus,
   SyncStatus,
 } from '@/lib/sessionService';
@@ -68,10 +65,36 @@ import {
   trackingService
 } from '@/lib/trackingService';
 import { RPE_LABELS, computeSessionLoadAU } from '@/lib/workload';
-import { drillTargetPercent, formatCountVsTarget, formatDrillTarget } from '@/lib/drillTargets';
+import {
+  drillCountsJumps,
+  drillSetPlan,
+  drillSetsByHand,
+  formatCountVsTarget,
+  formatRest,
+  restAfterDrill,
+  restBetweenSets,
+} from '@/lib/drillTargets';
 
-/** Rest between drills before the next one starts automatically. */
-const REST_BETWEEN_DRILLS_SECONDS = 180;
+/** The drill's set plan (sets × reps per set), or null. */
+function setPlanOf(drill: LiveTrackingState['drills'][number] | null | undefined) {
+  return drill ? drillSetPlan({ ...drill, category: normalizeCategory(drill.category) }) : null;
+}
+
+/**
+ * Reps (or jumps) the watch counted in the current drill. On drills whose sets the watch
+ * can't count (runs, shuttles…), each "Set done" tap is one full set.
+ */
+function drillCountOf(st: LiveTrackingState): number {
+  const drill = st.drills[st.currentDrillIndex];
+  if (drill && drillSetsByHand(normalizeCategory(drill.category), drill.name)) {
+    const plan = setPlanOf(drill);
+    return plan ? (st.setTaps || 0) * plan.reps : 0;
+  }
+  const m = st.activeDrillMetrics;
+  if (!drill || !m || m.drillIndex !== st.currentDrillIndex) return 0;
+  return drillCountsJumps(normalizeCategory(drill.category)) ? m.jumps : m.reps;
+}
+
 /** Warn when the athlete is within the outer 15% of the venue radius. */
 const BOUNDARY_WARN_RATIO = 0.85;
 /** Re-arm the warning once the athlete is back inside 75% of the radius. */
@@ -116,14 +139,6 @@ function formatMeters(meters: number): string {
   return `${Math.round(meters)} m`;
 }
 
-function getHeartRateZone(bpm: number): { label: string; color: string; zoneNum: number } {
-  if (bpm <= 0) return { label: 'Resting', color: '#9E9E9E', zoneNum: 0 };
-  if (bpm < 100) return { label: 'Warm-up', color: '#4CAF50', zoneNum: 1 };
-  if (bpm < 135) return { label: 'Fat Burn', color: '#00BCD4', zoneNum: 2 };
-  if (bpm < 160) return { label: 'Aerobic', color: '#FF9800', zoneNum: 3 };
-  if (bpm < 175) return { label: 'Anaerobic', color: '#E91E63', zoneNum: 4 };
-  return { label: 'Maximum', color: '#F44336', zoneNum: 5 };
-}
 
 // ─── Main Screen ──────────────────────────────────────────────
 
@@ -141,7 +156,6 @@ export default function LiveTrackingScreen() {
   const [selectedRpe, setSelectedRpe] = useState<number | null>(null);
 
   // Toggle for Collapsible All-Sensors Telemetry
-  const [showAllSensors, setShowAllSensors] = useState(false);
 
   // Venue geofence for the active session (null for at-home sessions)
   const [venueFence, setVenueFence] = useState<{
@@ -153,29 +167,28 @@ export default function LiveTrackingScreen() {
 
   // Rest countdown (seconds) shown between drills; null when not resting
   const [restRemaining, setRestRemaining] = useState<number | null>(null);
+  // For callbacks set up once (watch reconnect): tells the watch it is a rest, not a pause
+  const restRemainingRef = useRef<number | null>(null);
+  restRemainingRef.current = restRemaining;
+  /** When the current rest ends (ms since epoch): the countdown follows the real clock */
+  const restEndsAtRef = useRef(0);
+  /** The drill the current rest came after (the rest's "next drill" is the one after it). */
+  const restAfterDrillRef = useRef<number | null>(null);
+  /** The current rest: between two sets of a drill, or after the drill */
+  const restKindRef = useRef<'set' | 'drill' | null>(null);
+  const restStartedAtRef = useRef(0);
 
   // Ping Watch state
   const [pinging, setPinging] = useState(false);
   const [pingFeedback, setPingFeedback] = useState<string | null>(null);
 
-  // TEMP: test zone override state — must be declared before drillTracksJumps
+  // Test zone override (no longer set from the screen; kept for the drill timing logic)
   const [testZoneOverride, setTestZoneOverride] = useState<string | null>(null);
 
-  // Derive which metrics the CURRENT drill tracks — safe to call at hook level.
-  // When test zone override is active, use its category to resolve target metrics.
-  const currentDrillForHook =
-    state.drills.length > 0 && state.drills[state.currentDrillIndex]
-      ? state.drills[state.currentDrillIndex]
-      : null;
-  const effectiveTargetMetrics = testZoneOverride
-    ? (REGIME_DEFAULT_METRICS[testZoneOverride as keyof typeof REGIME_DEFAULT_METRICS] || ['heartRate', 'steps'])
-    : getDrillTargetMetrics(currentDrillForHook);
-  const drillTracksJumps = effectiveTargetMetrics.includes('jumps');
 
 
   // Pulse animation for live sync indicator
   const pulseAnim = useRef(new Animated.Value(1)).current;
-  const heartBeatAnim = useRef(new Animated.Value(1)).current;
 
   // Upload state of this session's data (tracking continues offline either way)
   const [sync, setSync] = useState<SyncStatus>({ pending: 0, lastSyncedAt: null });
@@ -323,6 +336,10 @@ export default function LiveTrackingScreen() {
         if (telemetry.completed) {
           // The watch reached the end of the last drill first (or End was pressed on it)
           if (!hasLivePacketRef.current) return;
+          // "Plan finished" right after the phone moved to a new drill (e.g. rest skipped into
+          // the last drill) can't be true: the watch judged the new drill on the old one's
+          // time. Don't end the session for it (pilot 2026-11-27)
+          if (telemetry.endReason !== 'ended_early' && trackingService.msSinceLocalDrillChange() < 5000) return;
           trackingService.setEndReason(telemetry.endReason ?? 'completed');
           sessionEndedRef.current = true;
           trackingService.updateFromWatch(telemetry);
@@ -331,7 +348,8 @@ export default function LiveTrackingScreen() {
           Speech.speak('Session complete. Great work.', { language: 'en-US' });
           notifySessionEnded(
             'Session complete 🏁',
-            `${trackingService.getState().sessionTitle} is finished. Rate how hard it was to save your session.`
+            `${trackingService.getState().sessionTitle} is finished. Rate how hard it was to save your session.`,
+            trackingService.runKey()
           );
           setRpePromptVisible(true);
           return;
@@ -341,6 +359,15 @@ export default function LiveTrackingScreen() {
         // Live packets for this run: the watch is in the session
         if (telemetry.sid || !expectedSid) noteWatchInSession(true);
         trackingService.updateFromWatch(telemetry);
+        // The watch skipped the rest between sets (its Skip rest): start the next set here too.
+        // A few seconds' grace: packets sent before the watch got the rest still say "running".
+        if (
+          restKindRef.current === 'set' &&
+          telemetry.paused === false &&
+          Date.now() - restStartedAtRef.current > 4000
+        ) {
+          endRestRef.current();
+        }
       },
       undefined,
       {
@@ -366,7 +393,9 @@ export default function LiveTrackingScreen() {
               if (drill) {
                 sendActiveWorkoutToWatch(st.currentDrillIndex, drill, getDrillTargetMetrics(drill), watchNodeId);
               }
-              if (st.isPaused) sendSessionPauseToWatch(watchNodeId);
+              const rest = restRemainingRef.current;
+              if (st.isPaused && rest != null && rest > 0) sendSessionRestToWatch(rest, watchNodeId);
+              else if (st.isPaused) sendSessionPauseToWatch(watchNodeId);
               else sendSessionResumeToWatch(watchNodeId);
             }
           }
@@ -381,6 +410,22 @@ export default function LiveTrackingScreen() {
     // Re-subscribe per run: starting a session reconnects to the watch
   }, [watchNodeId, runKey]);
 
+  // The watch finished the session on its own (its last drill record says so; e.g. started
+  // from the wrist with the phone on the bench): end it here too and ask for the RPE
+  useEffect(() => {
+    if (!state.isActive || !state.watchFinished || sessionEndedRef.current) return;
+    sessionEndedRef.current = true;
+    trackingService.setEndReason('completed');
+    trackingService.pauseTracking();
+    Vibration.vibrate([0, 600, 200, 600]);
+    notifySessionEnded(
+      'Session complete 🏁',
+      `${state.sessionTitle} is finished. Rate how hard it was to save your session.`,
+      trackingService.runKey()
+    );
+    setRpePromptVisible(true);
+  }, [state.isActive, state.watchFinished, state.sessionTitle]);
+
   // Wearer verification: watch taken off / random identity checks during the run
   useEffect(() => {
     if (!runKey) return;
@@ -388,13 +433,26 @@ export default function LiveTrackingScreen() {
     return () => wearerGuard.stop();
   }, [watchNodeId, runKey]);
 
-  // Start tracking if the screen was opened without an active session
+  // Opened without a running session: never start one here. Sessions start only from Start
+  // in WatchReadinessModal, after the face check. (Starting here let "Start training" on
+  // Home begin a session with no face check at all.) Waits for a run saved before the app
+  // closed to be restored first, so reopening a running session still works.
   useEffect(() => {
-    if (!trackingService.getState().isActive) {
-      trackingService.startTracking(null, undefined, undefined, 'Wear OS Watch');
-    }
-    setInitLoading(false);
-  }, []);
+    let cancelled = false;
+    trackingService.restored
+      .catch(() => undefined)
+      .then(() => {
+        if (cancelled) return;
+        if (!trackingService.getState().isActive) {
+          router.replace('/athlete/home' as any);
+          return;
+        }
+        setInitLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // For each run: load the scheduled session (drills, venue fence) and the watch link
   useEffect(() => {
@@ -431,7 +489,11 @@ export default function LiveTrackingScreen() {
             });
           }
           const current = trackingService.getState();
-          if (!current.sessionId || current.sessionId === 'live_session') {
+          // A placeholder run only joins the session the athlete checked in to
+          if (
+            (!current.sessionId || current.sessionId === 'live_session') &&
+            hasAthleteAccepted(session, athlete?.id)
+          ) {
             // The workout-sync effect below tells the watch about the first drill
             trackingService.startTracking(
               session,
@@ -592,35 +654,16 @@ export default function LiveTrackingScreen() {
         }),
       ])
     );
-    const heartBeat = Animated.loop(
-      Animated.sequence([
-        Animated.timing(heartBeatAnim, {
-          toValue: 1.18,
-          duration: 400,
-          easing: Easing.inOut(Easing.ease),
-          useNativeDriver: true,
-        }),
-        Animated.timing(heartBeatAnim, {
-          toValue: 1,
-          duration: 400,
-          easing: Easing.inOut(Easing.ease),
-          useNativeDriver: true,
-        }),
-      ])
-    );
+    // (The heart and drill icons animate in LiveSessionView)
     pulse.start();
-    heartBeat.start();
-    return () => {
-      pulse.stop();
-      heartBeat.stop();
-    };
-  }, [isFocused, pulseAnim, heartBeatAnim]);
+    return () => pulse.stop();
+  }, [isFocused, pulseAnim]);
 
   const handlePingWatch = async () => {
     setPinging(true);
     setPingFeedback('Pinging watch…');
     try {
-      const res = await pingWatch(watchNodeId);
+      const res = await pingWatch(watchNodeId, (status) => setPingFeedback(status));
       setPingFeedback(`✓ Responded ${res.rttMs}ms (Vibrated)`);
       setTimeout(() => setPingFeedback(null), 4000);
     } catch (err: any) {
@@ -658,7 +701,8 @@ export default function LiveTrackingScreen() {
       setResyncFeedback('Pinging watch…');
       let rtt: number;
       try {
-        rtt = (await pingWatch(watchNodeId)).rttMs;
+        // Pings, and opens a fresh connection when the current one gets no answer
+        rtt = (await pingWatch(watchNodeId, (status) => setResyncFeedback(status))).rttMs;
       } catch {
         setResyncFeedback('Watch didn’t answer. Open the SmartLit app on the watch, keep it next to the phone, then try again.');
         return;
@@ -812,43 +856,61 @@ export default function LiveTrackingScreen() {
     trackingService.prevDrill();
   };
 
-  // ── Test helper: cycles through every drill type and syncs watch ──
-  const TEST_ZONES: Array<{ category: string; metrics: string[]; minutes: number }> =
-    DRILL_CATEGORIES.map((category) => ({
-      category,
-      metrics: REGIME_DEFAULT_METRICS[category],
-      minutes: 3,
-    }));
   const testZoneIdxRef = useRef(0);
 
-  // Per-zone timer: restarts whenever the active drill/zone changes.
-  // Based on the watch-locked elapsed clock, so both devices tick together.
+  // Per-zone timer: the drill's own time (pauses and rests excluded, kept with the watch's
+  // drill time). The test zone override times from when it was picked.
   const zoneKey = `${runKey}|${state.currentDrillIndex}|${testZoneOverride ?? ''}`;
   const zoneAnchorRef = useRef({ key: zoneKey, at: state.elapsedSeconds - state.currentDrillSeconds });
   if (zoneAnchorRef.current.key !== zoneKey) {
     zoneAnchorRef.current = { key: zoneKey, at: state.elapsedSeconds };
   }
-  const zoneSeconds = Math.max(0, state.elapsedSeconds - zoneAnchorRef.current.at);
+  const zoneSeconds = testZoneOverride
+    ? Math.max(0, state.elapsedSeconds - zoneAnchorRef.current.at)
+    : state.currentDrillSeconds;
 
   // ── Enforce allocated drill duration: rest between drills, auto-finish after the last one ──
   const endRest = () => {
     setRestRemaining(null);
+    const kind = restKindRef.current;
+    restKindRef.current = null;
     if (sessionEndedRef.current) return;
-    handleNextDrill();
+    // Move on only from the drill the rest came after. Next Drill pressed on the watch during
+    // the rest already moved on (see the effect below): moving again skipped a drill unmeasured
+    const restAfter = restAfterDrillRef.current;
+    restAfterDrillRef.current = null;
+    const sameDrill = restAfter == null || trackingService.getState().currentDrillIndex === restAfter;
+    // Rest between sets: the next set of the same drill, counted from now
+    const nextSet = kind === 'set' && sameDrill;
+    if (nextSet) trackingService.startNextSet(drillCountOf(trackingService.getState()));
+    else if (sameDrill) handleNextDrill();
     if (watchOutOfSyncRef.current) {
       // Next drill waits for the watch: Reconnect resumes it
       pausedForResyncRef.current = true;
       Vibration.vibrate([0, 400, 200, 400]);
-      Speech.speak('Rest is over. Reconnect your watch to start the next drill.', { language: 'en-US' });
+      Speech.speak('Rest is over. Reconnect your watch to continue.', { language: 'en-US' });
       return;
     }
     trackingService.resumeTracking();
     sendSessionResumeToWatch(watchNodeId);
     Vibration.vibrate([0, 400, 200, 400]);
-    Speech.speak('Rest is over. Next drill starting.', { language: 'en-US' });
+    Speech.speak(
+      nextSet ? `Rest is over. Set ${trackingService.getState().setsDone + 1}, go.` : 'Rest is over. Next drill starting.',
+      { language: 'en-US' }
+    );
   };
   const endRestRef = useRef(endRest);
   endRestRef.current = endRest;
+
+  // The drill changed during the rest (Next Drill on the watch, which the phone follows):
+  // the athlete is starting it now, so the rest is over and tracking resumes. Otherwise both
+  // devices stayed paused through the new drill and it was never measured.
+  useEffect(() => {
+    if (restRemaining == null) return;
+    const restAfter = restAfterDrillRef.current;
+    if (restAfter == null || state.currentDrillIndex === restAfter) return;
+    endRestRef.current();
+  }, [state.currentDrillIndex, restRemaining]);
 
   useEffect(() => {
     if (
@@ -861,8 +923,46 @@ export default function LiveTrackingScreen() {
       return;
     }
     const drill = state.drills[state.currentDrillIndex];
-    if (!drill || !drill.durationMinutes || drill.durationMinutes <= 0) return;
-    if (zoneSeconds < drill.durationMinutes * 60) return;
+    if (!drill) return;
+    const timeUp = !!drill.durationMinutes && drill.durationMinutes > 0 && zoneSeconds >= drill.durationMinutes * 60;
+    // The coach's sets × reps: one set at a time (3 × 10 = three sets of 10 with a rest
+    // between them, not one count to 30). After the last set the drill is over even with
+    // time left.
+    const plan = setPlanOf(drill);
+    let setsDone = state.setsDone;
+    if (plan && !timeUp && setsDone < plan.sets) {
+      const done = drillCountOf(state);
+      // Sets finished on the watch while out of range: the next one counts from here
+      if (state.setBase < 0) {
+        trackingService.startNextSet(done);
+        return;
+      }
+      if (done - state.setBase < plan.reps) return;
+      setsDone += 1;
+      trackingService.completeSet(done, plan.reps);
+      if (setsDone < plan.sets) {
+        const rest = restBetweenSets(drill);
+        sendSetDoneToWatch(setsDone, rest, watchNodeId);
+        if (rest <= 0) {
+          Vibration.vibrate([0, 300, 150, 300]);
+          Speech.speak(`Set ${setsDone} done. Set ${setsDone + 1}, go.`, { language: 'en-US' });
+          return;
+        }
+        // Rest between sets: both devices pause (session time still counts), then the same drill
+        trackingService.pauseTracking({ rest: true });
+        restKindRef.current = 'set';
+        restStartedAtRef.current = Date.now();
+        restAfterDrillRef.current = state.currentDrillIndex;
+        restEndsAtRef.current = Date.now() + rest * 1000;
+        setRestRemaining(rest);
+        Vibration.vibrate([0, 500, 200, 500]);
+        Speech.speak(`Set ${setsDone} done. Rest for ${formatRest(rest)}.`, { language: 'en-US' });
+        return;
+      }
+    }
+    const targetReached = plan != null && setsDone >= plan.sets;
+    if (!timeUp && !targetReached) return;
+    const finished = targetReached && !timeUp ? 'Last set done.' : 'Drill complete.';
 
     const isLastDrill = state.currentDrillIndex >= state.drills.length - 1;
     if (isLastDrill) {
@@ -872,54 +972,53 @@ export default function LiveTrackingScreen() {
       sendSessionEndToWatch(watchNodeId);
       trackingService.pauseTracking();
       Vibration.vibrate([0, 600, 200, 600]);
-      Speech.speak('Session complete. Great work.', { language: 'en-US' });
+      Speech.speak(`${targetReached && !timeUp ? 'Last set done. ' : ''}Session complete. Great work.`, { language: 'en-US' });
       notifySessionEnded(
         'Session complete 🏁',
-        `${state.sessionTitle} is finished. Rate how hard it was to save your session.`
+        `${state.sessionTitle} is finished. Rate how hard it was to save your session.`,
+        trackingService.runKey()
       );
       setRpePromptVisible(true);
     } else {
-      // Drill time is up → pause both devices and start the rest countdown
-      trackingService.pauseTracking();
-      sendSessionPauseToWatch(watchNodeId);
-      setRestRemaining(REST_BETWEEN_DRILLS_SECONDS);
+      // The rest the coach set on this drill (3 minutes if none)
+      const rest = restAfterDrill(drill);
+      if (rest <= 0) {
+        // No rest: straight on to the next drill (the watch follows the drill change)
+        handleNextDrill();
+        Vibration.vibrate([0, 400, 200, 400]);
+        Speech.speak(`${finished} Next drill starting.`, { language: 'en-US' });
+        return;
+      }
+      // Drill time is up (or its target is done) → pause both devices and start the rest
+      // countdown. The rest is part of the session: its time still counts.
+      trackingService.pauseTracking({ rest: true });
+      sendSessionRestToWatch(rest, watchNodeId);
+      restKindRef.current = 'drill';
+      restStartedAtRef.current = Date.now();
+      restAfterDrillRef.current = state.currentDrillIndex;
+      restEndsAtRef.current = Date.now() + rest * 1000;
+      setRestRemaining(rest);
       Vibration.vibrate([0, 500, 200, 500]);
-      Speech.speak(
-        `Drill complete. Rest for ${Math.round(REST_BETWEEN_DRILLS_SECONDS / 60)} minutes.`,
-        { language: 'en-US' }
-      );
+      Speech.speak(`${finished} Rest for ${formatRest(rest)}.`, { language: 'en-US' });
     }
-  }, [zoneSeconds, state.isActive, state.isPaused, state.currentDrillIndex, state.drills, restRemaining, testZoneOverride]);
+  }, [zoneSeconds, state.isActive, state.isPaused, state.currentDrillIndex, state.drills, state.activeDrillMetrics, state.setsDone, state.setBase, state.setTaps, restRemaining, testZoneOverride]);
 
-  // Rest countdown
+  // Rest countdown, from the real clock: a 1-s timer chain stalls while the phone sleeps,
+  // which stretched the rest and kept both devices paused far longer than planned
+  const resting = restRemaining != null;
   useEffect(() => {
-    if (restRemaining == null) return;
-    if (restRemaining <= 0) {
-      endRestRef.current();
-      return;
-    }
-    const t = setTimeout(() => setRestRemaining((r) => (r == null ? r : r - 1)), 1000);
-    return () => clearTimeout(t);
+    if (!resting) return;
+    const update = () => {
+      const left = Math.max(0, Math.ceil((restEndsAtRef.current - Date.now()) / 1000));
+      setRestRemaining((r) => (r == null ? r : left));
+    };
+    update();
+    const t = setInterval(update, 500);
+    return () => clearInterval(t);
+  }, [resting]);
+  useEffect(() => {
+    if (restRemaining != null && restRemaining <= 0) endRestRef.current();
   }, [restRemaining]);
-
-  const handleTestNextZone = () => {
-    // If the session has real drills, use normal next-drill logic instead
-    if (state.drills.length > 1) {
-      handleNextDrill();
-      setTestZoneOverride(null);
-      return;
-    }
-    testZoneIdxRef.current = (testZoneIdxRef.current + 1) % TEST_ZONES.length;
-    const zone = TEST_ZONES[testZoneIdxRef.current];
-    // Update the phone UI AND sync the watch (advance drill counter + set new regime)
-    setTestZoneOverride(zone.category);
-    sendActiveWorkoutToWatch(
-      state.currentDrillIndex,
-      { name: zone.category, category: zone.category },
-      zone.metrics,
-      watchNodeId
-    );
-  };
 
   const handleCloseSummary = () => {
     setSummaryData(null);
@@ -945,178 +1044,6 @@ export default function LiveTrackingScreen() {
       ? state.drills[state.currentDrillIndex]
       : null;
 
-  // Test zone override takes priority when cycling zones without real drills
-  const activeCategory = normalizeCategory(testZoneOverride || currentDrill?.category);
-  const regimeConfig = getCategoryConfig(activeCategory);
-  const regimeGuide = REGIME_GUIDES[activeCategory];
-  const targetMetrics = testZoneOverride
-    ? (REGIME_DEFAULT_METRICS[activeCategory as keyof typeof REGIME_DEFAULT_METRICS] || ['heartRate', 'steps'])
-    : getDrillTargetMetrics(currentDrill);
-
-  // const drillTargetSeconds = currentDrill ? currentDrill.durationMinutes * 60 : 600;
-  // const drillProgress = Math.min(1, state.currentDrillSeconds / (drillTargetSeconds || 1));
-  const testZoneMinutes = TEST_ZONES.find((z) => z.category === testZoneOverride)?.minutes;
-  const allocatedMinutes = testZoneOverride ? testZoneMinutes : currentDrill?.durationMinutes;
-  const drillTargetSeconds = allocatedMinutes ? allocatedMinutes * 60 : 600;
-  const drillProgress = Math.min(1, zoneSeconds / (drillTargetSeconds || 1));
-  const hrZone = getHeartRateZone(state.heartRate);
-
-  // Live speed (km/h) and cadence (spm) from the watch; session averages as fallback
-  const currentSpeedKmH =
-    state.speedKmh != null
-      ? state.speedKmh.toFixed(1)
-      : state.elapsedSeconds > 0
-      ? ((state.meters / state.elapsedSeconds) * 3.6).toFixed(1)
-      : '0.0';
-
-  const spm =
-    state.cadenceSpm != null
-      ? Math.round(state.cadenceSpm)
-      : state.elapsedSeconds > 5
-      ? Math.round((state.steps / state.elapsedSeconds) * 60)
-      : 0;
-
-  // Watch sensor profile for the running workout, and whether the watch confirmed it
-  const sensorProfile =
-    SENSOR_PROFILES[
-      resolveSensorProfile(currentDrill ?? { name: activeCategory, category: activeCategory })
-    ];
-  const watchOnProfile = state.watchSensorProfile === sensorProfile.key;
-
-  // Active Drill metrics
-  const drillMetrics = state.activeDrillMetrics;
-
-  // ─── Primary 2 Hero Metrics Selection ──────────────────────
-  const primaryMetric1: MetricType =
-    targetMetrics.find((m) => !['heartRate', 'playerLoad', 'recovery'].includes(m)) ||
-    (targetMetrics.includes('recovery') ? 'recovery' : 'steps');
-  const primaryMetric2: MetricType = 'playerLoad';
-
-  /**
-   * Helper to render a dynamic Hero Card tailored to a specific reading.
-   */
-  const renderDynamicHeroCard = (metricKey: MetricType, isFirst: boolean) => {
-    const def = METRIC_DEFINITIONS[metricKey] || METRIC_DEFINITIONS['heartRate'];
-
-    let mainValue = '';
-    let subText = '';
-    let subIcon = 'information-outline';
-
-    switch (metricKey) {
-      case 'heartRate':
-        if (!state.isWatchOnWrist) {
-          mainValue = '--';
-          subText = 'No skin contact (off wrist)';
-          subIcon = 'heart-broken';
-        } else if (state.heartRate <= 0) {
-          mainValue = '--';
-          subText = 'Acquiring pulse...';
-          subIcon = 'heart-pulse';
-        } else {
-          mainValue = `${state.heartRate}`;
-          subText = `${hrZone.label} · Peak: ${drillMetrics.peakHeartRate > 0 ? drillMetrics.peakHeartRate : state.heartRate} bpm`;
-          subIcon = 'heart-pulse';
-        }
-        break;
-      case 'steps':
-        mainValue = drillMetrics.steps.toLocaleString();
-        subText = `${spm} spm · Total: ${state.steps.toLocaleString()}`;
-        subIcon = 'speedometer';
-        break;
-      case 'distance':
-        mainValue = formatMeters(drillMetrics.meters);
-        subText = `${currentSpeedKmH} km/h pace · Total: ${formatMeters(state.meters)}`;
-        subIcon = 'run-fast';
-        break;
-      case 'jumps':
-        mainValue = formatCountVsTarget(drillMetrics.jumps, currentDrillForHook);
-        subText = formatDrillTarget(currentDrillForHook, true)
-          ? `Target ${formatDrillTarget(currentDrillForHook, true)} · ${drillTargetPercent(drillMetrics.jumps, currentDrillForHook)}% done`
-          : `IMU Takeoffs · Total: ${state.jumps}`;
-        subIcon = 'human-male-height';
-        break;
-      case 'reps':
-        mainValue = formatCountVsTarget(drillMetrics.reps, currentDrillForHook);
-        subText = formatDrillTarget(currentDrillForHook, true)
-          ? `Target ${formatDrillTarget(currentDrillForHook, true)} · ${drillTargetPercent(drillMetrics.reps, currentDrillForHook)}% done`
-          : `Counted on the wrist · Total: ${state.reps}`;
-        subIcon = 'counter';
-        break;
-      case 'playerLoad':
-        mainValue = `${drillMetrics.playerLoadAU}`;
-        subText = `Regime AU · Total: ${state.playerLoadAU} AU`;
-        subIcon = 'lightning-bolt';
-        break;
-      case 'speed':
-        mainValue = `${currentSpeedKmH} km/h`;
-        subText = `Sprint velocity · ${spm} spm`;
-        subIcon = 'speedometer';
-        break;
-      case 'recovery':
-        if (!state.isWatchOnWrist || state.heartRate <= 0) {
-          mainValue = '--';
-          subText = 'Awaiting pulse reading';
-          subIcon = 'heart-broken';
-        } else {
-          mainValue = `-${drillMetrics.hrRecoveryDrop} BPM`;
-          subText = `Peak ${drillMetrics.peakHeartRate > 0 ? drillMetrics.peakHeartRate : state.heartRate} → ${state.heartRate} bpm`;
-          subIcon = 'arrow-down-bold-circle-outline';
-        }
-        break;
-    }
-
-    return (
-      <Surface
-        key={metricKey + isFirst}
-        style={[
-          styles.heroCard,
-          {
-            backgroundColor: theme.colors.elevation.level2,
-            borderColor: def.color + '40',
-          },
-        ]}
-        elevation={1}
-      >
-        <View style={styles.heroHeaderRow}>
-          <View style={[styles.heroIconBadge, { backgroundColor: def.bgColor }]}>
-            <Icon source={def.icon} size={20} color={def.color} />
-          </View>
-          <View style={{ flex: 1 }}>
-            <Text variant="labelSmall" style={[styles.heroMetricLabel, { color: def.color }]}>
-              {def.shortLabel}
-            </Text>
-            <Text variant="labelSmall" style={{ color: theme.colors.onSurfaceVariant, fontSize: 10 }}>
-              {def.label}
-            </Text>
-          </View>
-        </View>
-
-        <View style={{ marginVertical: 6 }}>
-          <Text
-            variant="displaySmall"
-            style={[styles.heroMetricValue, { color: theme.colors.onSurface }]}
-          >
-            {mainValue}
-          </Text>
-          <Text variant="labelSmall" style={{ color: theme.colors.onSurfaceVariant }}>
-            {def.unit}
-          </Text>
-        </View>
-
-        <View style={styles.heroSubRow}>
-          <Icon source={subIcon} size={13} color={theme.colors.onSurfaceVariant} />
-          <Text
-            variant="labelSmall"
-            style={{ color: theme.colors.onSurfaceVariant, fontSize: 11 }}
-            numberOfLines={1}
-          >
-            {subText}
-          </Text>
-        </View>
-      </Surface>
-    );
-  };
-
   return (
     <SafeAreaView style={[styles.safeArea, { backgroundColor: theme.colors.background }]}>
       {/* ─── Top Header Bar ─── */}
@@ -1130,8 +1057,12 @@ export default function LiveTrackingScreen() {
 
         <View style={styles.headerTitleGroup}>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-            <Text variant="titleMedium" style={{ fontWeight: '800', color: theme.colors.onSurface }}>
-              Regime Telemetry
+            <Text
+              variant="titleMedium"
+              numberOfLines={1}
+              style={{ fontWeight: '800', color: theme.colors.onSurface, flexShrink: 1 }}
+            >
+              {state.sessionTitle || 'Session'}
             </Text>
             <View
               style={{
@@ -1196,23 +1127,18 @@ export default function LiveTrackingScreen() {
                 : pingFeedback
                   ? pingFeedback
                   : !state.isWatchOnWrist
-                    ? `Off Wrist (No Skin Contact) · ${state.watchName}`
+                    ? 'Watch off wrist · counts held'
                     : state.isPaused
                       ? 'Paused'
                       : state.isMoving
                         ? `Active · ${state.watchName}`
-                        : `Stationary · ${state.watchName}`}
+                        : `Still · ${state.watchName}`}
             </Text>
           </Pressable>
         </View>
 
-        <IconButton
-          icon="stop-circle-outline"
-          iconColor={theme.colors.error}
-          size={24}
-          onPress={handleEndSession}
-          accessibilityLabel="End session"
-        />
+        {/* Keeps the title centred (Finish Session is in the bottom bar) */}
+        <View style={{ width: 48 }} />
       </View>
 
       {/* ─── Outside the venue: session stops when the countdown ends ─── */}
@@ -1284,7 +1210,7 @@ export default function LiveTrackingScreen() {
       )}
 
       {/* ─── Sync status: data is kept on the phone while offline ─── */}
-      {(sync.pending > 0 || sync.lastSyncedAt) && (
+      {sync.pending > 0 && (
         <View
           style={[
             styles.syncRow,
@@ -1308,412 +1234,16 @@ export default function LiveTrackingScreen() {
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
       >
-        {/* ─── Watch Match Status Banner ─── */}
-        <Surface
-          style={[
-            styles.matchBanner,
-            {
-              backgroundColor: !state.isWatchOnWrist
-                ? '#FEF2F2'
-                : state.isPaused
-                  ? '#FFFBEB'
-                  : state.isMoving
-                    ? '#F0FDF4'
-                    : theme.colors.elevation.level1,
-              borderColor: !state.isWatchOnWrist
-                ? '#FECACA'
-                : state.isPaused
-                  ? '#FDE68A'
-                  : state.isMoving
-                    ? '#BBF7D0'
-                    : theme.colors.outlineVariant,
-            },
-          ]}
-          elevation={0}
-        >
-          <Icon
-            source={
-              !state.isWatchOnWrist
-                ? 'watch-variant-off'
-                : state.isPaused
-                  ? 'pause-circle'
-                  : state.isMoving
-                    ? 'run-fast'
-                    : 'watch-vibrate'
-            }
-            size={20}
-            color={
-              !state.isWatchOnWrist
-                ? '#DC2626'
-                : state.isPaused
-                  ? '#D97706'
-                  : state.isMoving
-                    ? '#16A34A'
-                    : theme.colors.primary
-            }
-          />
-          <Text variant="bodySmall" style={{ flex: 1, color: theme.colors.onSurface }}>
-            {!state.isWatchOnWrist ? (
-              <Text style={{ color: '#991B1B' }}>
-                <Text style={{ fontWeight: '700' }}>Watch Off Wrist / Holding Strap: </Text>
-                No skin contact detected. Steps, distance, and jumps are held at current count until watch is fastened to your wrist.
-              </Text>
-            ) : state.isPaused ? (
-              <Text style={{ color: '#92400E' }}>
-                <Text style={{ fontWeight: '700' }}>Session Paused: </Text>
-                Sensor tracking is paused on smartwatch and mobile.
-              </Text>
-            ) : state.isMoving ? (
-              <Text style={{ color: '#166534' }}>
-                <Text style={{ fontWeight: '700' }}>Live Movement Streaming: </Text>
-                Active IMU readings streaming for current regime.
-              </Text>
-            ) : (
-              <Text style={{ color: theme.colors.onSurfaceVariant }}>
-                <Text style={{ fontWeight: '700' }}>Stationary on Table: </Text>
-                Held at current count until physical motion begins.
-              </Text>
-            )}
-          </Text>
-
-          <IconButton
-            icon="vibrate"
-            size={18}
-            onPress={handlePingWatch}
-            loading={pinging}
-            disabled={pinging}
-            accessibilityLabel="Ping watch"
-            style={{ margin: 0 }}
-          />
-        </Surface>
-
-        {/* ─── Active Regime Focus Banner ─── */}
-        <Surface
-          style={[
-            styles.regimeBanner,
-            {
-              backgroundColor: regimeConfig.bgColor,
-              borderColor: regimeConfig.color + '55',
-            },
-          ]}
-          elevation={0}
-        >
-          <View style={styles.regimeBannerTop}>
-            <View style={[styles.regimeIconBadge, { backgroundColor: '#FFFFFF' }]}>
-              <Icon source={regimeGuide.icon} size={22} color={regimeConfig.color} />
-            </View>
-
-            <View style={{ flex: 1 }}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                <Chip
-                  compact
-                  style={{ backgroundColor: '#FFFFFF' }}
-                  textStyle={{
-                    color: regimeConfig.color,
-                    fontWeight: '800',
-                    fontSize: 11,
-                  }}
-                >
-                  {activeCategory.toUpperCase()} PHASE
-                </Chip>
-                <Text variant="labelSmall" style={{ color: regimeConfig.color, fontWeight: '700' }}>
-                  Drill {state.currentDrillIndex + 1}/{Math.max(1, state.drills.length)}
-                </Text>
-              </View>
-
-              <Text
-                variant="titleMedium"
-                style={{ color: '#0F172A', fontWeight: '800', marginTop: 4 }}
-              >
-                {currentDrill?.name || regimeGuide.title}
-              </Text>
-            </View>
-          </View>
-
-          <Text variant="bodySmall" style={{ color: '#334155', marginTop: 4, lineHeight: 18 }}>
-            <Text style={{ fontWeight: '700', color: regimeConfig.color }}>
-              Target Focus: {regimeGuide.primaryReadingLabel}.{' '}
-            </Text>
-            {regimeGuide.targetGuidance}
-          </Text>
-
-          {/* Watch sensors chosen for this workout */}
-          <View style={[styles.targetChip, { backgroundColor: '#FFFFFF', borderColor: '#CBD5E1', marginTop: 8, alignSelf: 'flex-start' }]}>
-            <Icon source={sensorProfile.icon} size={14} color="#334155" />
-            <Text style={[styles.targetChipText, { color: '#334155', flexShrink: 1 }]}>
-              Watch: {sensorProfile.label} · {sensorProfile.sensors}
-            </Text>
-            <Icon
-              source={watchOnProfile ? 'check-circle' : 'progress-clock'}
-              size={14}
-              color={watchOnProfile ? '#2E7D32' : '#94A3B8'}
-            />
-          </View>
-
-          {/* Watch movement analytics: sprints, explosive starts, top speed, wrist orientation */}
-          <View style={[styles.targetChip, { backgroundColor: '#FFFFFF', borderColor: '#CBD5E1', marginTop: 8, alignSelf: 'flex-start' }]}>
-            <Icon source="run-fast" size={14} color="#334155" />
-            <Text style={[styles.targetChipText, { color: '#334155', flexShrink: 1 }]}>
-              Sprints {state.sprints} · Accels {state.accelerations} · Top {state.maxSpeedKmh.toFixed(1)} km/h
-              {(() => {
-                const o = liveOrientation(state.wristPitch, state.wristRoll);
-                return o ? ` · Wrist: ${ORIENTATION_INFO[o].label} (${Math.round(state.wristPitch ?? 0)}°)` : '';
-              })()}
-            </Text>
-          </View>
-
-          {/* Active Target Metrics Chips */}
-          <View style={styles.targetMetricsRow}>
-            {targetMetrics.map((mKey) => {
-              const def = METRIC_DEFINITIONS[mKey];
-              if (!def) return null;
-              return (
-                <View
-                  key={mKey}
-                  style={[styles.targetChip, { backgroundColor: '#FFFFFF', borderColor: def.color }]}
-                >
-                  <Icon source={def.icon} size={14} color={def.color} />
-                  <Text style={[styles.targetChipText, { color: def.color }]}>
-                    {def.label}
-                  </Text>
-                </View>
-              );
-            })}
-          </View>
-        </Surface>
-
-        {/* ─── Primary Cards: Movement (left) · AU (right) ─── */}
-        <View style={styles.heroRow}>
-          {renderDynamicHeroCard(primaryMetric1, true)}
-          {renderDynamicHeroCard(primaryMetric2, false)}
-        </View>
-
-        {/* ─── Compact Heart Rate Card ─── */}
-        <Surface
-          style={[
-            styles.tertiaryStrip,
-            {
-              backgroundColor: theme.colors.elevation.level1,
-              borderWidth: 1,
-              borderColor: theme.colors.outlineVariant,
-              justifyContent: 'space-between',
-            },
-          ]}
-          elevation={0}
-        >
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-            <Animated.View style={{ transform: [{ scale: state.isPaused ? 1 : heartBeatAnim }] }}>
-              <Icon source="heart-pulse" size={22} color="#D32F2F" />
-            </Animated.View>
-            <Text variant="titleLarge" style={{ fontWeight: '800', color: theme.colors.onSurface }}>
-              {!state.isWatchOnWrist || state.heartRate <= 0 ? '--' : state.heartRate}
-              <Text style={{ fontSize: 12, color: theme.colors.onSurfaceVariant }}> bpm</Text>
-            </Text>
-          </View>
-          <View style={{ alignItems: 'flex-end' }}>
-            <Text
-              variant="labelSmall"
-              style={{
-                fontWeight: '800',
-                color:
-                  !state.isWatchOnWrist || state.heartRate <= 0 ? '#DC2626' : hrZone.color,
-              }}
-            >
-              {!state.isWatchOnWrist
-                ? 'Off wrist'
-                : state.heartRate <= 0
-                  ? 'Acquiring…'
-                  : `Zone ${hrZone.zoneNum} · ${hrZone.label}`}
-            </Text>
-            <Text variant="labelSmall" style={{ color: theme.colors.onSurfaceVariant, fontSize: 10 }}>
-              Avg {state.isWatchOnWrist && drillMetrics.avgHeartRate > 0 ? drillMetrics.avgHeartRate : '--'} · Peak{' '}
-              {state.isWatchOnWrist && drillMetrics.peakHeartRate > 0 ? drillMetrics.peakHeartRate : '--'}
-            </Text>
-          </View>
-        </Surface>
-
-        {/* ─── Current Drill Stepper & Timer Card ─── */}
-        <Surface
-          style={[
-            styles.drillCard,
-            {
-              backgroundColor: theme.colors.elevation.level1,
-              borderColor: theme.colors.outlineVariant,
-            },
-          ]}
-          elevation={0}
-        >
-          <View style={styles.drillHeader}>
-            <View style={{ flex: 1 }}>
-              <Text variant="labelSmall" style={{ color: theme.colors.onSurfaceVariant }}>
-                Drill timeline
-              </Text>
-              <Text
-                variant="titleMedium"
-                style={{ color: theme.colors.onSurface, fontWeight: '800', marginTop: 2 }}
-              >
-                {currentDrill?.name || state.sessionTitle}
-              </Text>
-            </View>
-
-            <View style={{ alignItems: 'flex-end' }}>
-              <Text
-                variant="titleMedium"
-                style={{ color: theme.colors.primary, fontWeight: '800' }}
-              >
-                {formatDuration(zoneSeconds)}
-                <Text style={{ fontSize: 13, color: theme.colors.onSurfaceVariant }}>
-                  {' '}/ {allocatedMinutes ? `${allocatedMinutes}m` : 'Open'}
-                </Text>
-              </Text>
-              <Text variant="labelSmall" style={{ color: theme.colors.onSurfaceVariant, fontSize: 10 }}>
-                Total: {formatDuration(state.elapsedSeconds)}
-              </Text>
-            </View>
-          </View>
-
-          <ProgressBar
-            progress={drillProgress}
-            color={regimeConfig.color}
-            style={styles.drillProgressBar}
-          />
-
-          <View style={styles.drillControls}>
-            <Button
-              mode="text"
-              compact
-              icon="chevron-left"
-              disabled={state.currentDrillIndex === 0}
-              onPress={handlePrevDrill}
-              labelStyle={{ fontSize: 12 }}
-            >
-              Previous Drill
-            </Button>
-
-            <Button
-              mode="contained-tonal"
-              compact
-              icon="skip-next"
-              disabled={state.currentDrillIndex >= state.drills.length - 1}
-              onPress={handleNextDrill}
-              labelStyle={{ fontSize: 12, fontWeight: '700' }}
-            >
-              Next Drill ({state.currentDrillIndex + 1}/{state.drills.length})
-            </Button>
-          </View>
-
-          {/* Jumps are counted by the watch only (each one checked to be a real jump) */}
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
-            {drillTracksJumps && (
-              <Chip compact icon="watch">
-                Jumps: counted by watch
-              </Chip>
-            )}
-            {drillTracksJumps && state.watchJumpsRejected > 0 && (
-              <Chip compact icon="alert-circle-outline" textStyle={{ color: '#B45309' }}>
-                {state.watchJumpsRejected} not counted (not a full jump, or heart rate didn&apos;t rise)
-              </Chip>
-            )}
-
-            {/* TEMP: test zone cycler — syncs watch with each drill zone */}
-            <Button
-              mode="outlined"
-              compact
-              icon="bug-outline"
-              onPress={handleTestNextZone}
-              labelStyle={{ fontSize: 11 }}
-            >
-              Test: Next Zone
-            </Button>
-          </View>
-        </Surface>
-
-        {/* ─── Collapsible All-Sensor Telemetry Drawer ─── */}
-        <Surface
-          style={[
-            styles.allSensorsCard,
-            {
-              backgroundColor: theme.colors.elevation.level1,
-              borderColor: theme.colors.outlineVariant,
-            },
-          ]}
-          elevation={0}
-        >
-          <Pressable
-            onPress={() => setShowAllSensors(!showAllSensors)}
-            style={styles.allSensorsHeader}
-          >
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <Icon source="tune" size={18} color={theme.colors.primary} />
-              <Text variant="labelLarge" style={{ fontWeight: '700', color: theme.colors.onSurface }}>
-                Cumulative Session Telemetry
-              </Text>
-            </View>
-
-            <IconButton
-              icon={showAllSensors ? 'chevron-up' : 'chevron-down'}
-              size={20}
-              onPress={() => setShowAllSensors(!showAllSensors)}
-              style={{ margin: 0 }}
-            />
-          </Pressable>
-
-          {showAllSensors && (
-            <View style={styles.allSensorsGrid}>
-              <Divider style={{ marginVertical: 8 }} />
-
-              <View style={styles.sensorRow}>
-                <View style={styles.sensorCol}>
-                  <Text variant="labelSmall" style={styles.sensorLabel}>Session time</Text>
-                  <Text variant="titleMedium" style={styles.sensorVal}>
-                    {formatDuration(state.elapsedSeconds)}
-                  </Text>
-                </View>
-
-                <View style={styles.sensorCol}>
-                  <Text variant="labelSmall" style={styles.sensorLabel}>Steps</Text>
-                  <Text variant="titleMedium" style={styles.sensorVal}>
-                    {state.steps.toLocaleString()}
-                  </Text>
-                </View>
-
-                <View style={styles.sensorCol}>
-                  <Text variant="labelSmall" style={styles.sensorLabel}>Distance</Text>
-                  <Text variant="titleMedium" style={styles.sensorVal}>
-                    {formatMeters(state.meters)}
-                  </Text>
-                </View>
-              </View>
-
-              <View style={[styles.sensorRow, { marginTop: 12 }]}>
-                <View style={styles.sensorCol}>
-                  <Text variant="labelSmall" style={styles.sensorLabel}>Jumps</Text>
-                  <Text variant="titleMedium" style={styles.sensorVal}>
-                    {state.jumps}
-                  </Text>
-                </View>
-
-                <View style={styles.sensorCol}>
-                  <Text variant="labelSmall" style={styles.sensorLabel}>Heart rate</Text>
-                  <Text variant="titleMedium" style={[styles.sensorVal, { color: '#D32F2F' }]}>
-                    {!state.isWatchOnWrist
-                      ? '-- (Off wrist)'
-                      : state.heartRate <= 0
-                        ? 'Acquiring...'
-                        : `${state.heartRate} bpm`}
-                  </Text>
-                </View>
-
-                <View style={styles.sensorCol}>
-                  <Text variant="labelSmall" style={styles.sensorLabel}>Load</Text>
-                  <Text variant="titleMedium" style={[styles.sensorVal, { color: '#F59E0B' }]}>
-                    {state.playerLoadAU} AU
-                  </Text>
-                </View>
-              </View>
-            </View>
-          )}
-        </Surface>
+        {/* Drill, its two main numbers, heart rate, totals: the same view the coach sees */}
+        <LiveSessionView
+          data={liveViewDataOf(state, zoneSeconds)}
+          controls={{
+            onPrevDrill: handlePrevDrill,
+            onNextDrill: handleNextDrill,
+            onSetDone: () => trackingService.tapSetDone(),
+            setDoneDisabled: state.isPaused || restRemaining != null,
+          }}
+        />
       </ScrollView>
 
       {/* ─── Bottom Action Controls ─── */}
@@ -1759,16 +1289,18 @@ export default function LiveTrackingScreen() {
         <View style={styles.summaryOverlay}>
           <Surface style={[styles.summaryCard, { backgroundColor: theme.colors.surface }]} elevation={5}>
             <Text variant="titleLarge" style={{ fontWeight: '800', color: theme.colors.onSurface }}>
-              Rest Time
+              {restKindRef.current === 'set' ? 'Rest between sets' : 'Rest Time'}
             </Text>
             <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant, marginTop: 4 }}>
-              Drill complete. Next drill starts automatically.
+              {restKindRef.current === 'set'
+                ? `Set ${state.setsDone} of ${setPlanOf(currentDrill)?.sets ?? '?'} done. The next set starts automatically.`
+                : 'Drill complete. Next drill starts automatically.'}
             </Text>
             <Text variant="displayMedium" style={{ fontWeight: '800', textAlign: 'center', marginVertical: 20 }}>
               {formatDuration(restRemaining)}
             </Text>
             <Button mode="contained" onPress={() => endRestRef.current()}>
-              Skip Rest & Start Next Drill
+              {restKindRef.current === 'set' ? `Skip Rest & Start Set ${state.setsDone + 1}` : 'Skip Rest & Start Next Drill'}
             </Button>
           </Surface>
         </View>
@@ -2022,6 +1554,12 @@ export default function LiveTrackingScreen() {
 // ─── Styles ───────────────────────────────────────────────────
 
 const styles = StyleSheet.create({
+  setByHandRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginTop: 10,
+  },
   syncRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -2066,14 +1604,6 @@ const styles = StyleSheet.create({
     paddingBottom: 32,
     gap: 14,
   },
-  matchBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    padding: 12,
-    borderRadius: 12,
-    borderWidth: 1,
-  },
 
   // Regime Banner
   regimeBanner: {
@@ -2097,25 +1627,6 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.08,
     shadowRadius: 4,
     elevation: 2,
-  },
-  targetMetricsRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 6,
-    marginTop: 4,
-  },
-  targetChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 14,
-    borderWidth: 1,
-  },
-  targetChipText: {
-    fontSize: 11,
-    fontWeight: '700',
   },
 
   // Hero Row (Regime Specific 2 Hero Metrics)
@@ -2205,17 +1716,6 @@ const styles = StyleSheet.create({
   },
 
   // Drill Stepper Card
-  drillCard: {
-    borderRadius: 18,
-    padding: 16,
-    borderWidth: 1,
-    gap: 12,
-  },
-  drillHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'flex-start',
-  },
   drillProgressBar: {
     height: 8,
     borderRadius: 4,

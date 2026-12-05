@@ -1,5 +1,5 @@
 import React from 'react';
-import { StyleSheet, View } from 'react-native';
+import { Pressable, StyleSheet, View } from 'react-native';
 import { Icon, Text } from 'react-native-paper';
 
 import { Readiness } from '@/lib/coachService';
@@ -21,14 +21,39 @@ export function FatiguePill({ fatigue }: { fatigue: FatigueResult }) {
 }
 
 /** Athlete's status in a running session (same as the coach's Home live monitor). */
-export function LiveStatusPill({ progress }: { progress: SessionProgress }) {
+export function LiveStatusPill({ progress, onPress }: { progress: SessionProgress; onPress?: () => void }) {
   const c = athletePresence(null, progress);
-  return (
+  const pill = (
     <View style={[styles.pill, styles.livePill, { backgroundColor: c.bg }]}>
       <Icon source={c.icon} size={11} color={c.fg} />
       <Text style={[styles.pillText, { color: c.fg }]}>{c.label}</Text>
+      {onPress && <Icon source="chevron-right" size={12} color={c.fg} />}
     </View>
   );
+  if (!onPress) return pill;
+  return (
+    <Pressable
+      onPress={onPress}
+      hitSlop={6}
+      style={({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })}
+      accessibilityRole="button"
+      accessibilityLabel={`${c.label}: open live view`}
+    >
+      {pill}
+    </Pressable>
+  );
+}
+
+/** Opens the coach's live view of an athlete's running session (app/coach/live-athlete.tsx). Used only by the session's list of attended athletes (Sessions tab). */
+export function openLiveAthlete(
+  router: { push: (href: any) => void },
+  p: Pick<SessionProgress, 'sessionId' | 'athleteId'>,
+  name?: string
+) {
+  router.push({
+    pathname: '/coach/live-athlete',
+    params: { sessionId: String(p.sessionId), athleteId: String(p.athleteId), name: name ?? '' },
+  });
 }
 
 /** Mid-tone colors readable on both light and dark surfaces (bars, dots, values). */

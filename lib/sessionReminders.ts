@@ -34,14 +34,21 @@ const startTrigger = (date: Date): Notifications.NotificationTriggerInput => ({
   ...(Platform.OS === 'android' ? { channelId: CHANNEL_ID } : {}),
 });
 
-async function scheduleFor(session: DbSession, startsAt: Date): Promise<void> {
+/**
+ * [lateHeadsUp]: the heads-up time has passed but the athlete hasn't had one yet (learned of
+ * the session, or checked in, less than 10 minutes before it): send it right away. Off when
+ * this session's reminders were already scheduled: the re-sync on every Home load used to
+ * send the heads-up again each time in the last 10 minutes (pilot 2026-11-29).
+ */
+async function scheduleFor(session: DbSession, startsAt: Date, lateHeadsUp = true): Promise<void> {
   const id = String(session.id);
   const where = session.locationType === 'at_home' ? 'At home' : session.venueName || 'the venue';
-  const data = { type: 'session_start', sessionId: id };
+  // `kind` matches the database's push of the same reminder, so the open app shows one of them
+  const data = (kind: 'soon' | 'start' | 'nudge') => ({ type: 'session_start', sessionId: id, kind });
   const headsUpAt = startsAt.getTime() - HEADS_UP_BEFORE_MS;
-  // Learned of it less than 10 minutes before the start: heads-up right away instead
+  const late = headsUpAt <= Date.now();
   const headsUpWhen = Math.max(headsUpAt, Date.now() + 5_000);
-  if (headsUpWhen < startsAt.getTime() - 60_000) {
+  if ((!late || lateHeadsUp) && headsUpWhen < startsAt.getTime() - 60_000) {
     const minsLeft = Math.max(1, Math.round((startsAt.getTime() - headsUpWhen) / 60_000));
     await Notifications.scheduleNotificationAsync({
       identifier: PRE_PREFIX + id,
@@ -49,11 +56,11 @@ async function scheduleFor(session: DbSession, startsAt: Date): Promise<void> {
         title: `🔔 Session starts in ${minsLeft} minute${minsLeft === 1 ? '' : 's'}`,
         body: `${session.title} · ${where}. Put on your watch and get ready to start.`,
         sound: true,
-        data,
+        data: data('soon'),
       },
       trigger: startTrigger(new Date(headsUpWhen)),
     });
-  } else {
+  } else if (!late) {
     await Notifications.cancelScheduledNotificationAsync(PRE_PREFIX + id).catch(() => undefined);
   }
   await Notifications.scheduleNotificationAsync({
@@ -62,7 +69,7 @@ async function scheduleFor(session: DbSession, startsAt: Date): Promise<void> {
       title: '⏰ Your session is starting',
       body: `${session.title} · ${where}. Your clock is ticking — start your session now.`,
       sound: true,
-      data,
+      data: data('start'),
     },
     trigger: startTrigger(startsAt),
   });
@@ -70,9 +77,9 @@ async function scheduleFor(session: DbSession, startsAt: Date): Promise<void> {
     identifier: NUDGE_PREFIX + id,
     content: {
       title: 'You haven’t started yet',
-      body: `${session.title} began 5 minutes ago. Open SmartLit and tap Start Session.`,
+      body: `${session.title} began 5 minutes ago. Start it from your watch or in SmartLit.`,
       sound: true,
-      data,
+      data: data('nudge'),
     },
     trigger: startTrigger(new Date(startsAt.getTime() + NUDGE_AFTER_MS)),
   });
@@ -80,7 +87,8 @@ async function scheduleFor(session: DbSession, startsAt: Date): Promise<void> {
 
 /**
  * Makes the scheduled reminders match the athlete's upcoming sessions. Sessions the
- * athlete declined, was marked absent from, or already finished get none.
+ * athlete declined, was marked absent from, already finished, or is training in right now
+ * (pass those in [finishedIds]) get none.
  */
 export async function syncSessionReminders(
   sessions: DbSession[],
@@ -116,16 +124,16 @@ export async function syncSessionReminders(
 
     for (const [id, { session, startsAt }] of wanted) {
       // (Re)schedule: same identifiers replace the old ones, so a changed time is picked up
-      if (startsAt.getTime() > now) await scheduleFor(session, startsAt);
+      if (startsAt.getTime() > now) await scheduleFor(session, startsAt, !have.has(id));
       else if (!have.has(id)) {
         // Started a moment ago and the app only now learned of it: just the nudge
         await Notifications.scheduleNotificationAsync({
           identifier: NUDGE_PREFIX + id,
           content: {
             title: '⏰ Your session has started',
-            body: `${session.title}: your clock is ticking — start your session now.`,
+            body: `${session.title}: your clock is ticking — start it from your watch or in SmartLit.`,
             sound: true,
-            data: { type: 'session_start', sessionId: id },
+            data: { type: 'session_start', sessionId: id, kind: 'nudge' },
           },
           trigger: startTrigger(new Date(Math.max(now + 5_000, startsAt.getTime() + NUDGE_AFTER_MS))),
         });

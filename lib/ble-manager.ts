@@ -6,6 +6,8 @@
  */
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { drillSetPlan, restAfterDrill, restBetweenSets } from './drillTargets';
+import { router } from 'expo-router';
 import { PermissionsAndroid, Platform } from 'react-native';
 import { BleManager, Device, State } from 'react-native-ble-plx';
 import {
@@ -293,7 +295,7 @@ export async function safeConnectToDevice(device: Device): Promise<Device> {
     // Negotiate higher MTU on Android for fast, reliable unfragmented characteristic writes
     if (Platform.OS === 'android') {
       try {
-        await connected.requestMTU(512);
+        noteMtu(await connected.requestMTU(512));
       } catch {}
     }
     return connected;
@@ -373,7 +375,7 @@ export async function connectAndReadPairingCode(device: Device): Promise<{
       const refreshed = await device.connect({ autoConnect: false, refreshGatt: 'OnConnected' });
       await refreshed.discoverAllServicesAndCharacteristics();
       try {
-        await refreshed.requestMTU(512);
+        noteMtu(await refreshed.requestMTU(512));
       } catch {}
       finalDevice = refreshed;
       watchUid = await readWatchUid(refreshed);
@@ -434,6 +436,77 @@ export async function findWatchByPairingCode(
  * Writes "CONFIRMED" to the watch's PAIRING_CONFIRM characteristic.
  * The watch shows an Accept/Decline prompt to the watch user.
  */
+// ─── Long commands ─────────────────────────────────────────────
+// One Bluetooth write carries at most (MTU - 3) bytes: 509 at best, often less. A longer
+// command was cut off without any error, so the watch got broken JSON and ignored it: the
+// session start, the hand-over (the watch's Start screen) and the reconnect after a drop
+// all failed for plans with several drills, worse once sets × reps were added (pilot
+// 2026-11-30). Longer commands now go in numbered pieces the watch puts back together:
+//   CK:<id>:<index>:<count>:<piece>
+
+/** Packet size agreed on each connection (by device id). */
+const negotiatedMtu = new Map<string, number>();
+
+function noteMtu(device: Device | null | undefined) {
+  if (device?.mtu) negotiatedMtu.set(device.id, device.mtu);
+}
+
+/** Bytes one write can carry on this connection. */
+function writeLimit(device: Device): number {
+  const mtu = negotiatedMtu.get(device.id) ?? device.mtu ?? 23;
+  return Math.max(20, Math.min(509, mtu - 3));
+}
+
+const utf8Size = (ch: string): number => {
+  const c = ch.codePointAt(0) ?? 0;
+  return c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+};
+
+/** Splits text into pieces of at most `maxBytes` UTF-8 bytes (never inside a character). */
+function splitUtf8(text: string, maxBytes: number): string[] {
+  const pieces: string[] = [];
+  let piece = '';
+  let size = 0;
+  for (const ch of text) {
+    const n = utf8Size(ch);
+    if (size + n > maxBytes && piece) {
+      pieces.push(piece);
+      piece = '';
+      size = 0;
+    }
+    piece += ch;
+    size += n;
+  }
+  if (piece) pieces.push(piece);
+  return pieces;
+}
+
+async function writeWithResponse(device: Device, payload: string): Promise<void> {
+  const value = utf8ToBase64(payload);
+  try {
+    await device.writeCharacteristicWithResponseForService(BLE_SERVICE_UUID, PAIRING_CONFIRM_CHAR_UUID, value);
+  } catch {
+    // One retry: a busy link can reject a single write
+    await new Promise((r) => setTimeout(r, 150));
+    await device.writeCharacteristicWithResponseForService(BLE_SERVICE_UUID, PAIRING_CONFIRM_CHAR_UUID, value);
+  }
+}
+
+/** Sends a command too long for one write as numbered pieces (each confirmed by the watch). */
+async function writeInPieces(device: Device, payload: string): Promise<void> {
+  const id = Math.random().toString(36).slice(2, 6);
+  // Room left for the text after the longest header ("CK:abcd:999:999:")
+  const room = Math.max(4, writeLimit(device) - 16);
+  const pieces = splitUtf8(payload, room);
+  for (let i = 0; i < pieces.length; i++) {
+    try {
+      await writeWithResponse(device, `CK:${id}:${i}:${pieces.length}:${pieces[i]}`);
+    } catch (err: any) {
+      throw new Error(`Failed to send command to watch (part ${i + 1} of ${pieces.length}): ${err?.message || 'write failed'}`);
+    }
+  }
+}
+
 /**
  * Writes a command string to the watch's PAIRING_CONFIRM characteristic.
  *
@@ -450,6 +523,13 @@ async function writeCommandToConfirmCharacteristic(
   device: Device,
   payload: string
 ): Promise<void> {
+  // Too long for one write: in pieces (see writeInPieces)
+  let bytes = 0;
+  for (const ch of payload) bytes += utf8Size(ch);
+  if (bytes > writeLimit(device)) {
+    await writeInPieces(device, payload);
+    return;
+  }
   const base64Value = utf8ToBase64(payload);
 
   try {
@@ -659,6 +739,10 @@ export async function connectToWatchForUnlink(
   watchNodeId?: string,
   onStatusUpdate?: (status: string) => void
 ): Promise<Device> {
+  return connectOneAtATime(watchNodeId, () => connectToWatchOnce(watchNodeId, onStatusUpdate));
+}
+
+async function connectOneAtATime(watchNodeId: string | undefined, connect: () => Promise<Device>): Promise<Device> {
   const key = watchNodeId ?? '';
   while (connectInFlight) {
     if (connectInFlight.key === key) return connectInFlight.promise;
@@ -666,7 +750,7 @@ export async function connectToWatchForUnlink(
     // watch connected, and the fast path below then returns it straight away)
     await connectInFlight.promise.catch(() => undefined);
   }
-  const promise = connectToWatchOnce(watchNodeId, onStatusUpdate);
+  const promise = connect();
   const entry = { key, promise };
   connectInFlight = entry;
   try {
@@ -674,6 +758,50 @@ export async function connectToWatchForUnlink(
   } finally {
     if (connectInFlight === entry) connectInFlight = null;
   }
+}
+
+/**
+ * Drops the current connection to the watch and opens a new one, re-reading its services
+ * (Android's cached copy is cleared). For a link that looks connected but gets no answers:
+ * when the watch app restarts, its Bluetooth service starts over while the phone can stay
+ * on the old connection, and every ping then went unanswered (pilot 2026-11-29: "Reconnect
+ * watch" kept pinging and never got the watch back). The session's telemetry subscription
+ * sees the disconnect and resubscribes on the new connection by itself.
+ */
+export async function reconnectWatchFresh(
+  watchNodeId?: string,
+  onStatusUpdate?: (status: string) => void
+): Promise<Device> {
+  const manager = getBleManager();
+  const id = isDirectWatchId(watchNodeId) ? watchNodeId! : activeTelemetryDevice?.id;
+  return connectOneAtATime(watchNodeId, async () => {
+    if (id) {
+      onStatusUpdate?.('Reconnecting to the watch…');
+      if (activeTelemetryDevice?.id.toLowerCase() === id.toLowerCase()) activeTelemetryDevice = null;
+      await manager.cancelDeviceConnection(id).catch(() => {});
+      await new Promise((r) => setTimeout(r, 600));
+      try {
+        const device = await Promise.race([
+          manager.connectToDevice(id, Platform.OS === 'android' ? { refreshGatt: 'OnConnected' } : undefined),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Reconnection timeout')), 8000)),
+        ]);
+        await device.discoverAllServicesAndCharacteristics();
+        if (Platform.OS === 'android') {
+          try {
+            noteMtu(await device.requestMTU(512));
+          } catch {}
+        }
+        if (await hasWatchService(device)) {
+          activeTelemetryDevice = device;
+          return device;
+        }
+      } catch (err: any) {
+        console.log('Fresh reconnect to the watch failed, scanning instead:', err?.message);
+      }
+    }
+    // Not reachable by its address (or no address known): find it by scanning
+    return connectToWatchOnce(watchNodeId, onStatusUpdate);
+  });
 }
 
 async function connectToWatchOnce(
@@ -730,7 +858,7 @@ async function connectToWatchOnce(
       await device.discoverAllServicesAndCharacteristics();
       if (Platform.OS === 'android') {
         try {
-          await device.requestMTU(512);
+          noteMtu(await device.requestMTU(512));
         } catch {}
       }
 
@@ -756,7 +884,7 @@ async function connectToWatchOnce(
         await freshDevice.discoverAllServicesAndCharacteristics();
         if (Platform.OS === 'android') {
           try {
-            await freshDevice.requestMTU(512);
+            noteMtu(await freshDevice.requestMTU(512));
           } catch {}
         }
         const freshSvcs = await freshDevice.services().catch(() => []);
@@ -845,7 +973,7 @@ async function connectToWatchOnce(
             await connectedDevice.discoverAllServicesAndCharacteristics();
             if (Platform.OS === 'android') {
               try {
-                await connectedDevice.requestMTU(512);
+                noteMtu(await connectedDevice.requestMTU(512));
               } catch {}
             }
             activeTelemetryDevice = connectedDevice;
@@ -921,6 +1049,8 @@ export interface SessionStartData {
     durationMinutes: number;
     category?: string;
     sensorProfile?: SensorProfile;
+    /** Rest after this drill (s), as the coach set it */
+    restSeconds?: number;
   }>;
   /** Shown on the watch: venue name, or "At Home" for at-home sessions */
   venueName?: string | null;
@@ -998,6 +1128,9 @@ export async function sendStartSessionToWatch(
         durationMinutes: d.durationMinutes,
         category: d.category,
         profile: resolveSensorProfile(d),
+        // Rest after this drill (s), for the watch running the plan on its own
+        rest: restAfterDrill(d),
+        ...setFields(d),
       })),
     })}`;
 
@@ -1018,6 +1151,57 @@ export async function sendStartSessionToWatch(
     }
     throw err;
   }
+}
+
+/**
+ * Hands the session to the watch (after the face check and a successful ping): the athlete
+ * starts it from the wrist when it is time, and the phone can stay on the bench. The watch
+ * keeps it until it starts, the session's time is over, or it is taken off the wrist.
+ */
+export type ArmSessionData = SessionStartData & {
+  wearer: { name: string; jersey?: string | null };
+  /** Scheduled start / end (epoch ms; 0 = not known) */
+  startsAt: number;
+  endsAt: number;
+};
+
+/**
+ * Hands the session to the watch through the outbox: delivered now if the watch is
+ * connected, otherwise as soon as it connects. Replaces a hand-over not delivered yet.
+ */
+export function queueArmSessionForWatch(data: ArmSessionData): Promise<void> {
+  return queueForWatch('arm', buildArmPayload(data));
+}
+
+/** Takes back a session handed to the watch (also replaces one still waiting to go out). */
+export function sendDisarmToWatch(): Promise<void> {
+  return queueForWatch('arm', 'DISARM');
+}
+
+function buildArmPayload(data: ArmSessionData): string {
+  const clean = (v: string) => v.replace(/[|"\\]/g, '').trim();
+  const payload = `ARM_SESSION:${JSON.stringify({
+    sid: data.sid,
+    title: data.title,
+    venue: data.locationType === 'at_home' ? null : data.venueName ?? null,
+    locationType: data.locationType,
+    date: data.date,
+    startTime: data.startTime,
+    drillCount: data.drillCount,
+    totalDurationMinutes: data.totalDurationMinutes,
+    drills: (data.drills || []).map((d) => ({
+      name: d.name,
+      durationMinutes: d.durationMinutes,
+      category: d.category,
+      profile: resolveSensorProfile(d),
+      rest: restAfterDrill(d),
+      ...setFields(d),
+    })),
+    wearer: { name: clean(data.wearer.name).slice(0, 24) || 'Athlete', jersey: data.wearer.jersey ? clean(data.wearer.jersey).slice(0, 3) : '' },
+    startsAt: Math.max(0, Math.round(data.startsAt)),
+    endsAt: Math.max(0, Math.round(data.endsAt)),
+  })}`;
+  return payload;
 }
 
 /** Where the phone's running session is, for a watch rejoining it. */
@@ -1056,6 +1240,8 @@ export function sendRejoinSessionToWatch(
       durationMinutes: d.durationMinutes,
       category: d.category,
       profile: resolveSensorProfile(d),
+      rest: restAfterDrill(d),
+      ...setFields(d),
     })),
     rejoin: {
       secs: Math.max(0, Math.round(at.secs)),
@@ -1074,7 +1260,15 @@ export function sendRejoinSessionToWatch(
 }
 
 export interface WatchLiveTelemetry {
+  /** Sets finished in the current drill on the watch (newer watch builds) */
+  setsDone?: number;
+  /** "Set done" taps on the watch in the current drill (sets it can't count) */
+  setTaps?: number;
+  /** The watch's heart-rate sensor is running (false: e.g. its permission not granted) */
+  hrSensorOn?: boolean;
   secs: number;
+  /** Time in the current drill (rests and pauses excluded); absent on older watch builds */
+  drillSecs?: number;
   steps: number;
   meters: number;
   jumps: number;
@@ -1192,7 +1386,8 @@ export function startLiveTelemetrySubscription(
   onTelemetry: (data: WatchLiveTelemetry) => void,
   onStatusChange?: (status: string) => void,
   handlers?: {
-    onDrillRecord?: (record: WatchDrillRecord) => void;
+    /** Returns false when the record isn't for the running session (it's then added to a saved one) */
+    onDrillRecord?: (record: WatchDrillRecord) => boolean | void;
     onConnectionChange?: (connected: boolean) => void;
     /** Watch status: drills still stored on it, and whether it is running a session */
     onWatchSyncStatus?: (status: { pending: number; active: boolean }) => void;
@@ -1225,7 +1420,11 @@ export function startLiveTelemetrySubscription(
       // A drill the watch stored while out of range
       const record = parseDrillRecord(parsed);
       if (record) {
-        handlers?.onDrillRecord?.(record);
+        if (handlers?.onDrillRecord?.(record) === false) {
+          // Not this run's (e.g. from the session saved before this one): add it there
+          storeLateDrillRecord(record, (ack) => sendSessionControlCommand(ack, watchNodeId));
+          return;
+        }
         // Delivered: the watch may delete its copy (it re-sends until this arrives)
         sendSessionControlCommand(`DRILL_ACK:${record.sid}:${record.index}`, watchNodeId);
         return;
@@ -1242,6 +1441,7 @@ export function startLiveTelemetrySubscription(
 
       const telemetry: WatchLiveTelemetry = {
         secs: parsed.secs !== undefined ? Number(parsed.secs) : (undefined as any),
+        drillSecs: typeof parsed.dsecs === 'number' && parsed.dsecs >= 0 ? parsed.dsecs : undefined,
         steps: Number(parsed.steps ?? 0),
         meters: Number(parsed.meters ?? 0),
         jumps: Number(parsed.jumps ?? 0),
@@ -1273,6 +1473,9 @@ export function startLiveTelemetrySubscription(
         blips: optionalNumber(parsed.blip),
         hrAnomalies: optionalNumber(parsed.hrj),
         jumpsRejected: optionalNumber(parsed.jrej),
+        setsDone: typeof parsed.sd === 'number' && parsed.sd >= 0 ? parsed.sd : undefined,
+        setTaps: typeof parsed.st === 'number' && parsed.st >= 0 ? parsed.st : undefined,
+        hrSensorOn: typeof parsed.hro === 'boolean' ? parsed.hro : undefined,
       };
       onTelemetry(telemetry);
     } catch {
@@ -1511,6 +1714,32 @@ export async function sendSessionPauseToWatch(watchNodeId?: string) {
   return sendSessionControlCommand(SESSION_PAUSE_CMD, watchNodeId);
 }
 
+/**
+ * Pause for the rest between drills: "PAUSE_SESSION:REST:<secs>". Older watches only
+ * look for PAUSE_SESSION and pause as before; newer ones show "Resting" and a countdown.
+ */
+export async function sendSessionRestToWatch(restSeconds: number, watchNodeId?: string) {
+  return sendSessionControlCommand(`${SESSION_PAUSE_CMD}:REST:${Math.max(0, Math.round(restSeconds))}`, watchNodeId);
+}
+
+/**
+ * A set is finished: the watch rests `restSeconds` (0 = no rest) and then counts the next
+ * set from zero. `setsDone`: sets finished in this drill.
+ */
+export async function sendSetDoneToWatch(setsDone: number, restSeconds: number, watchNodeId?: string) {
+  const rest = Math.max(0, Math.round(restSeconds));
+  return sendSessionControlCommand(
+    rest > 0 ? `${SESSION_PAUSE_CMD}:REST:${rest}:SET:${setsDone}` : `SET_DONE:${setsDone}`,
+    watchNodeId
+  );
+}
+
+/** Sets × reps for the watch: sets, reps per set, rest between sets. Empty without a plan. */
+function setFields(d: { category?: string | null; sets?: number; reps?: number; restSeconds?: number }) {
+  const plan = drillSetPlan(d);
+  return plan ? { sets: plan.sets, reps: plan.reps, srest: restBetweenSets(d) } : {};
+}
+
 export async function sendSessionResumeToWatch(watchNodeId?: string) {
   return sendSessionControlCommand(SESSION_RESUME_CMD, watchNodeId);
 }
@@ -1579,20 +1808,26 @@ export async function pingWatch(
   try {
     return await pingOnce(device, onStatusUpdate);
   } catch (firstErr: any) {
-    console.warn('Ping attempt failed, trying once more:', firstErr?.message);
-    // A busy watch can miss one ping: try again on the same link while it is up, and
-    // reconnect only if the link itself is gone
+    console.warn('Ping attempt failed, trying again:', firstErr?.message);
+    // A busy watch can miss one ping: try once more on the same link while it is up
     const stillConnected = await getBleManager().isDeviceConnected(device.id).catch(() => false);
     if (stillConnected) {
       onStatusUpdate?.('No answer yet, pinging again…');
-    } else {
-      onStatusUpdate?.('Reconnecting to watch…');
-      device = await connectToWatchForUnlink(watchNodeId || device.id, onStatusUpdate);
-      activeTelemetryDevice = device;
+      try {
+        return await pingOnce(device, onStatusUpdate, SECOND_PING_TIMEOUT_MS);
+      } catch (secondErr: any) {
+        console.warn('No answer on this link either, reconnecting:', secondErr?.message);
+      }
     }
+    // Gone, or connected but not answering (watch app restarted): a new connection
+    device = await reconnectWatchFresh(watchNodeId || device.id, onStatusUpdate);
+    onStatusUpdate?.('Reconnected, pinging the watch…');
     return await pingOnce(device, onStatusUpdate);
   }
 }
+
+/** Second ping on the same link: shorter, since a fresh connection comes next. */
+const SECOND_PING_TIMEOUT_MS = 4000;
 
 /**
  * The connection to ping over. A live link (session telemetry or the persistent watch link)
@@ -1619,7 +1854,8 @@ async function getPingDevice(
 /** One PING → PONG exchange on an open connection. */
 function pingOnce(
   device: Device,
-  onStatusUpdate?: (status: string) => void
+  onStatusUpdate?: (status: string) => void,
+  timeoutMs: number = PING_TIMEOUT_MS
 ): Promise<PingWatchResult> {
   onStatusUpdate?.('Sending ping signal to watch…');
 
@@ -1687,7 +1923,7 @@ function pingOnce(
           new Error('Watch ping timed out. Ensure the watch is awake and nearby.')
         );
       }
-    }, PING_TIMEOUT_MS);
+    }, timeoutMs);
 
     // 1. Subscribe to response characteristic for PONG notifications
     try {
@@ -1824,8 +2060,11 @@ export async function findNearbyWatch(
 export type WatchLinkStatus = 'idle' | 'connecting' | 'connected' | 'disconnected';
 
 const WATCH_OUTBOX_KEY = '@smartathlete_watch_outbox_v1';
-const LINK_RETRY_MIN_MS = 8_000;
-const LINK_RETRY_MAX_MS = 60_000;
+// Retry soon and keep retrying often: the phone and watch should be connected by the time
+// the athlete is next to the watch, with no ping needed (pilot 2026-11-28). Was 8 s rising
+// to 60 s, so walking up to the watch could take a minute to connect.
+const LINK_RETRY_MIN_MS = 3_000;
+const LINK_RETRY_MAX_MS = 15_000;
 
 let linkNodeId: string | undefined;
 let linkEnabled = false;
@@ -1877,6 +2116,7 @@ async function flushWatchOutbox(): Promise<void> {
   for (const [key, payload] of Object.entries(box)) {
     try {
       await writeCommandToConfirmCharacteristic(device, payload);
+      if (key === 'arm') noteArmPayloadDelivered(payload);
       const latest = await readOutbox();
       if (latest[key] === payload) {
         delete latest[key];
@@ -1886,6 +2126,28 @@ async function flushWatchOutbox(): Promise<void> {
       return; // connection dropped: the rest waits for the next connection
     }
   }
+}
+
+/** A hand-over just reached the watch: the phone's copy waits for the watch's status from now. */
+function noteArmPayloadDelivered(payload: string) {
+  if (!payload.startsWith('ARM_SESSION:')) return;
+  try {
+    const sid = JSON.parse(payload.slice('ARM_SESSION:'.length))?.sid;
+    if (typeof sid === 'string') trackingService.noteArmDelivered(sid);
+  } catch {}
+}
+
+/**
+ * The watch's status names the session it holds to start from the wrist. Never acted on
+ * while a hand-over still waits in the outbox (the watch can't hold it yet). When the phone
+ * drops its copy, the outbox is cleared too: a hand-over the phone no longer follows must
+ * never reach the watch afterwards (QA 2026-12-03: started on the watch, phone never did).
+ */
+async function onWatchArmedStatus(armedSid: string | null): Promise<void> {
+  const box = await readOutbox();
+  if (box.arm?.startsWith('ARM_SESSION:')) return;
+  const dropped = await trackingService.noteWatchArmed(armedSid);
+  if (dropped) await sendDisarmToWatch().catch(() => undefined);
 }
 
 /**
@@ -1913,6 +2175,19 @@ function watchForDisconnect(device: Device) {
   });
 }
 
+/** The watch answers a read on this connection (within a few seconds). */
+async function watchAnswers(device: Device): Promise<boolean> {
+  try {
+    await Promise.race([
+      device.readCharacteristicForService(BLE_SERVICE_UUID, LIVE_TELEMETRY_CHAR_UUID),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('no answer')), 4000)),
+    ]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function scheduleLinkTick(delay: number) {
   if (!linkEnabled) return;
   if (linkTimer) clearTimeout(linkTimer);
@@ -1929,6 +2204,23 @@ async function linkTick() {
     // Already connected (by this link or by a session)?
     const current = activeTelemetryDevice;
     if (current && (await getBleManager().isDeviceConnected(current.id).catch(() => false))) {
+      // Connected on paper only? After the watch app restarts the phone can stay on the old
+      // connection, where nothing reaches the watch any more (hand-over and Start were lost,
+      // pilot 2026-11-30). A read the watch must answer tells; no answer = connect afresh.
+      if (!trackingService.getState().isActive && !(await watchAnswers(current))) {
+        console.warn('[watch link] Connected but the watch does not answer: reconnecting');
+        setLinkStatus('connecting');
+        const fresh = await reconnectWatchFresh(linkNodeId ?? current.id);
+        if (!linkEnabled) return;
+        activeTelemetryDevice = fresh;
+        linkFailures = 0;
+        setLinkStatus('connected');
+        watchForDisconnect(fresh);
+        monitorLinkMessages(fresh);
+        await flushWatchOutbox();
+        scheduleLinkTick(LINK_RETRY_MAX_MS);
+        return;
+      }
       linkFailures = 0;
       setLinkStatus('connected');
       watchForDisconnect(current);
@@ -2000,6 +2292,25 @@ export function subscribeWatchUnlinkEvents(listener: (e: WatchUnlinkEvent) => vo
   };
 }
 
+/**
+ * A stored watch drill that isn't part of a running session: added to the saved session it
+ * belongs to, then acknowledged so the watch can delete its copy. The watch re-sends every
+ * couple of seconds until then, so a record already being handled is skipped.
+ */
+const lateRecordsInFlight = new Set<string>();
+function storeLateDrillRecord(record: WatchDrillRecord, ack: (cmd: string) => unknown) {
+  const key = `${record.sid}:${record.index}`;
+  if (lateRecordsInFlight.has(key)) return;
+  lateRecordsInFlight.add(key);
+  trackingService
+    .applyLateWatchDrillRecord(record)
+    .then((keep) => {
+      if (keep) ack(`DRILL_ACK:${record.sid}:${record.index}`);
+    })
+    .catch(() => undefined)
+    .finally(() => lateRecordsInFlight.delete(key));
+}
+
 function stopLinkMonitor() {
   try {
     linkMonitorSub?.remove();
@@ -2023,9 +2334,30 @@ function monitorLinkMessages(device: Device) {
         if (error || !characteristic?.value) return;
         try {
           const p = JSON.parse(base64ToUtf8(characteristic.value));
+          // The watch runs a session the athlete started from the wrist (handed over from this
+          // phone): start the phone's side and show it. Telemetry packets carry the run id too.
+          const runningSid =
+            p?.t === 'sync' ? (p.active === true && typeof p.sid === 'string' ? p.sid : null)
+            : !p?.t && typeof p?.sid === 'string' && p.completed !== true ? p.sid
+            : null;
+          if (runningSid && trackingService.peekArmedRun()?.sid === runningSid) {
+            followWatchStartedRun(runningSid);
+            return;
+          }
           // The watch says it's still running a session the phone has already ended
           if (p?.t === 'sync' && p.active === true) {
-            endOrphanedWatchSession().catch(() => undefined);
+            endOrphanedWatchSession(typeof p.sid === 'string' ? p.sid : null).catch(() => undefined);
+            return;
+          }
+          // Which session the watch holds to start from the wrist (newer watch builds)
+          if (p?.t === 'sync' && 'armed' in p) {
+            onWatchArmedStatus(typeof p.armed === 'string' ? p.armed : null).catch(() => undefined);
+          }
+          // Drills the watch recorded while out of range, sent now that the phone is near
+          // again (outside a session nothing listened for them, so they never synced)
+          const record = parseDrillRecord(p);
+          if (record) {
+            storeLateDrillRecord(record, (cmd) => writeToLinkedWatch(cmd));
             return;
           }
           // The watch repeats some messages; one prompt at a time is enough
@@ -2043,6 +2375,26 @@ function monitorLinkMessages(device: Device) {
   }
 }
 
+/** Starts the phone's side of a run the athlete started on the watch, and opens it. */
+let followingSid: string | null = null;
+function followWatchStartedRun(sid: string) {
+  if (followingSid === sid) return;
+  followingSid = sid;
+  trackingService
+    .startFromWatch(sid)
+    .then((started) => {
+      if (!started) return;
+      console.log('[watchLink] Session started on the watch -> following it');
+      try {
+        router.push('/athlete/live-tracking' as any);
+      } catch {}
+    })
+    .catch(() => undefined)
+    .finally(() => {
+      followingSid = null;
+    });
+}
+
 /**
  * The watch is still in a session but the phone isn't: the phone's END never arrived
  * (watch out of range, or taken off and left behind when the session ended). Without this
@@ -2050,11 +2402,16 @@ function monitorLinkMessages(device: Device) {
  * forever. Only after the phone restored any saved run, so a live session is never ended.
  */
 let lastOrphanEndAt = 0;
-async function endOrphanedWatchSession(): Promise<void> {
+async function endOrphanedWatchSession(watchSid: string | null): Promise<void> {
   if (Date.now() - lastOrphanEndAt < 5_000) return;
   lastOrphanEndAt = Date.now();
   await trackingService.restored;
   if (trackingService.getState().isActive) return;
+  // The session handed to the watch: it is meant to run (the run id check above starts it
+  // once the saved hand-over is loaded). A run the phone doesn't hold, e.g. an older
+  // hand-over, is ended: the phone would never follow it (the two must agree).
+  const armed = await trackingService.getArmedRun();
+  if (armed && (!watchSid || armed.sid === watchSid)) return;
   console.log('[watchLink] Watch still in an ended session -> sending END');
   await writeToLinkedWatch(SESSION_END_CMD);
 }

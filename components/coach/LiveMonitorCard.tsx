@@ -8,6 +8,8 @@ import { athletePresence, isMonitorWindow, Presence, presenceOrder, subscribeCoa
 import { getJerseyNumbersByAthlete } from '@/lib/coachService';
 import { getProfilePhotoUrls } from '@/lib/profilePhoto';
 import { DbSession, getSessionProgress, getUpcomingSessions, SessionProgress } from '@/lib/sessionService';
+import { useActiveTeamChange } from '@/lib/coachTeams';
+import { openAthleteDetail } from '@/lib/athleteDetailModal';
 import { useNow } from '@/lib/useNow';
 
 import SupervisionRequestCard from './SupervisionRequestCard';
@@ -33,9 +35,13 @@ export default function LiveMonitorCard({ teamSize, refreshKey }: { teamSize?: n
     setProgress(await getSessionProgress(list.map((s) => s.id)));
   }, []);
 
+  const loadSeq = useRef(0);
   const loadAll = useCallback(
     async (force = false) => {
+      const seq = ++loadSeq.current;
       const all = await getUpcomingSessions({ force });
+      // A newer load (another team picked meanwhile) wins
+      if (seq !== loadSeq.current) return;
       const list = all.filter(isMonitorWindow);
       sessionsRef.current = list;
       setSessions(list);
@@ -50,6 +56,14 @@ export default function LiveMonitorCard({ teamSize, refreshKey }: { teamSize?: n
   useEffect(() => {
     loadAll().catch(() => undefined);
   }, [loadAll, refreshKey]);
+
+  // Another team picked: its live sessions only (the dashboard reloads them through refreshKey)
+  useActiveTeamChange(() => {
+    loadSeq.current += 1;
+    sessionsRef.current = [];
+    setSessions([]);
+    setProgress(new Map());
+  });
 
   // Realtime: progress uploads refresh the statuses, check-ins refresh the roster
   useEffect(() => {
@@ -142,15 +156,15 @@ export default function LiveMonitorCard({ teamSize, refreshKey }: { teamSize?: n
                   jersey={jerseys.get(Number(att.athleteId))}
                   photo={att.userId ? photos.get(att.userId) : undefined}
                   presence={presence}
+                  // The athlete's profile. Their live session opens only from the session's
+                  // list of attended athletes (Sessions tab)
                   onPress={() =>
-                    router.push({
-                      pathname: '/coach/athlete-detail',
-                      params: {
-                        id: String(att.athleteId),
-                        name: att.athleteName,
-                        jersey: jerseys.get(Number(att.athleteId)) ?? '',
-                      },
-                    } as any)
+                    openAthleteDetail({
+                      id: att.athleteId,
+                      name: att.athleteName,
+                      jersey: jerseys.get(Number(att.athleteId)) ?? '',
+                      photo: att.userId ? photos.get(att.userId) : undefined,
+                    })
                   }
                 />
               ))
@@ -193,7 +207,12 @@ function AthleteRow({
     .map((w) => w[0]?.toUpperCase())
     .join('');
   return (
-    <Pressable onPress={onPress} style={[styles.row, { borderTopColor: theme.colors.outlineVariant }]}>
+    <Pressable
+      onPress={onPress}
+      style={({ pressed }) => [styles.row, { borderTopColor: theme.colors.outlineVariant, opacity: pressed ? 0.7 : 1 }]}
+      accessibilityRole="button"
+      accessibilityLabel={`${name}, ${presence.label}, open profile`}
+    >
       {photo ? (
         <Image source={{ uri: photo }} style={styles.avatar} contentFit="cover" />
       ) : (
@@ -216,6 +235,7 @@ function AthleteRow({
         <Icon source={presence.icon} size={12} color={presence.fg} />
         <Text style={{ color: presence.fg, fontSize: 11, fontWeight: '700' }}>{presence.label}</Text>
       </View>
+      <Icon source="chevron-right" size={18} color={theme.colors.onSurfaceVariant} />
     </Pressable>
   );
 }

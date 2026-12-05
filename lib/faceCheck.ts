@@ -11,6 +11,7 @@ export type FaceCheckFailure =
   | 'no_face_in_photo'
   | 'needs_internet'
   | 'camera_denied'
+  | 'camera_unavailable'
   | 'cancelled';
 
 export type FaceCheckResult = { ok: true } | { ok: false; reason: FaceCheckFailure; message: string };
@@ -37,6 +38,8 @@ export const FACE_CHECK_MESSAGES: Record<FaceCheckFailure, string> = {
     'Your profile picture has no clear face. Change it in your Profile to a clear photo of your face (if it’s locked, your coach approves the change).',
   needs_internet: 'Connect to the internet once so your profile picture can be prepared for face checks.',
   camera_denied: 'Allow camera access in your phone settings to verify with your face.',
+  camera_unavailable:
+    "The camera didn't start. Close any other app using the camera, wait a few seconds and try again.",
   cancelled: 'Face check was cancelled.',
 };
 

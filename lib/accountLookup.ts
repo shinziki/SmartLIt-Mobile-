@@ -1,4 +1,4 @@
-import { emailHash, isMaskedEmail } from './privacy';
+import { emailHash, hashPassword, isMaskedEmail, verifyPassword } from './privacy';
 import { supabase } from './supabase';
 
 type AccountTable = 'tbl_athletes' | 'tbl_coaches';
@@ -98,4 +98,119 @@ export async function signInWithAccountPassword(
 
   const retry = await supabase.auth.signInWithPassword({ email, password });
   return retry.error ?? null;
+}
+
+/**
+ * The password typed didn't match the account table's copy. That copy can be out of date:
+ * changing the password in the app's Profile only changed the sign-in (Supabase Auth), so
+ * the correct new password was turned away as "Invalid username or password" (pilot
+ * 2026-11-30). The sign-in itself decides: if it accepts the password, the user is signed
+ * in and the table's copy is brought up to date. Returns true when signed in.
+ */
+export async function signInWhenTableIsStale(
+  table: AccountTable,
+  rowId: number | string,
+  email: string | null | undefined,
+  password: string
+): Promise<boolean> {
+  if (!email) return false;
+  const { error } = await supabase.auth.signInWithPassword({ email, password });
+  if (error) return false;
+  const passwordHash = hashPassword(password);
+  const { error: updateError } = await supabase
+    .from(table)
+    .update({ password: passwordHash, confirmPassword: passwordHash })
+    .eq('id', rowId);
+  if (updateError) console.warn('[accountLookup] Could not update the stored password:', updateError.message);
+  return true;
+}
+
+/**
+ * Is there an account of this role with this username or email? Asked through the
+ * sa_account_exists function (supabase_teams.sql): the account tables only answer
+ * signed-in users about their own row. `exists` is null when the server couldn't say.
+ */
+export async function accountExists(
+  role: 'athlete' | 'coach',
+  login: string
+): Promise<{ exists: boolean | null; error: { message: string } | null }> {
+  const { data, error } = await supabase.rpc('sa_account_exists', {
+    p_role: role,
+    p_login: login.trim(),
+  });
+  if (error) return { exists: null, error };
+  return { exists: data === true, error: null };
+}
+
+export type AccountSignInResult =
+  | { ok: true; row: { id: number; [key: string]: any }; email: string }
+  | { ok: false; message: string };
+
+/**
+ * Signs in to Supabase Auth with a username or email, without reading the account
+ * tables first. Then loads the account's own row (now allowed) and refreshes the
+ * password copy kept in the table when it was out of date or still plain text.
+ * A login that belongs to the other role is signed out again.
+ */
+export async function signInAccount(
+  role: 'athlete' | 'coach',
+  login: string,
+  password: string
+): Promise<AccountSignInResult> {
+  const input = login.trim();
+  const table: AccountTable = role === 'athlete' ? 'tbl_athletes' : 'tbl_coaches';
+  const noAccount = `No ${role} account found with that username or email.`;
+  const offline =
+    "Couldn't reach the server to check your account. Check your internet connection and try again.";
+
+  // 1. Account exists?
+  const { exists, error: existsError } = await accountExists(role, input);
+  if (existsError) {
+    console.warn('[accountLookup] Account check failed:', existsError.message);
+    return { ok: false, message: offline };
+  }
+  if (!exists) return { ok: false, message: noAccount };
+
+  // 2. Real email for the Auth sign-in (the table only keeps a masked one)
+  const email = input.includes('@') ? input : await loginEmailForUsername(input, role);
+  if (!email) {
+    return {
+      ok: false,
+      message: 'Could not sign in with your username. Please sign in with your email address instead.',
+    };
+  }
+
+  // 3. Sign in (repairs an out-of-sync Auth login from the table password if needed)
+  const signInError = await signInWithAccountPassword(role, input, email, password);
+  if (signInError) {
+    console.warn('[accountLookup] Auth sign-in failed:', signInError.message);
+    if (/invalid login credentials/i.test(signInError.message)) {
+      return { ok: false, message: 'Invalid username or password.' };
+    }
+    if (/fetch|network/i.test(signInError.message)) return { ok: false, message: offline };
+    return { ok: false, message: signInError.message };
+  }
+
+  // 4. The account's own row (readable now that the user is signed in)
+  const { data: row, error: rowError } = await findAccountByEmail(table, email, '*');
+  if (!row) {
+    if (rowError) console.warn('[accountLookup] Could not load the account:', rowError.message);
+    try {
+      await supabase.auth.signOut({ scope: 'local' });
+    } catch {}
+    return { ok: false, message: rowError ? offline : noAccount };
+  }
+
+  // 5. Keep the table's password copy current (used to repair the Auth login later)
+  const check = verifyPassword(password, row.password);
+  if (!check.ok || check.needsUpgrade) {
+    const passwordHash = hashPassword(password);
+    const { error: updateError } = await supabase
+      .from(table)
+      .update({ password: passwordHash, confirmPassword: passwordHash })
+      .eq('id', row.id);
+    if (updateError) console.warn('[accountLookup] Could not update the stored password:', updateError.message);
+  }
+
+  return { ok: true, row, email };
 }

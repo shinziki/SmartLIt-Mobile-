@@ -1,8 +1,11 @@
 import { useFocusEffect } from '@react-navigation/native';
+import TeamSwitcher from '@/components/coach/TeamSwitcher';
+import { useActiveTeamChange, useLatestRequest } from '@/lib/coachTeams';
 import { useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Pressable, RefreshControl, StyleSheet, View } from 'react-native';
 
+import { openLiveAthlete } from '@/components/coach/readiness';
 import { athletePresence, subscribeCoachLive } from '@/lib/coachLive';
 import {
   ActivityIndicator,
@@ -36,13 +39,13 @@ import {
   getSessionResults,
   getUpcomingSessions,
   invalidateSessionsCache,
+  compareSessionsBySchedule,
   isSessionEnded,
   isSessionProgressAvailable,
   reviewWearerVerification,
   SessionOutcome,
   sessionOutcome,
   SessionProgress,
-  SessionType,
   VerifyStatus,
 } from '../../lib/sessionService';
 
@@ -120,14 +123,6 @@ const SYNC_BADGE: Record<AthleteSyncState, { icon: string; color: string; bg: st
   synced: { icon: 'cloud-check-outline', color: '#2E7D32', bg: '#DCFCE7', label: 'Synced' },
 };
 
-// ─── Badge Colors ─────────────────────────────────────────────
-
-const TYPE_BADGE_COLORS: Record<string, { bg: string; text: string; label: string }> = {
-  training: { bg: '#D6F5D6', text: '#1B5E3B', label: 'Training' },
-  sc: { bg: '#D9ECEB', text: '#2E6B65', label: 'S&C' },
-  scrimmage: { bg: '#FCE8D5', text: '#8B5E3C', label: 'Scrimmage' },
-};
-
 // ─── Session Card Component ──────────────────────────────────
 
 interface SessionCardProps {
@@ -148,6 +143,7 @@ interface SessionCardProps {
 }
 
 function SessionCard({ session, onDelete, onEdit, progress, results, jerseys, photos, onReviewed }: SessionCardProps) {
+  const router = useRouter();
   const theme = useTheme();
   const [showAttendees, setShowAttendees] = useState(false);
   // Athletes whose result details are open
@@ -159,12 +155,6 @@ function SessionCard({ session, onDelete, onEdit, progress, results, jerseys, ph
       else next.add(athleteId);
       return next;
     });
-  const badge = TYPE_BADGE_COLORS[session.sessionType] || {
-    bg: '#E2E8F0',
-    text: '#334155',
-    label: session.sessionType,
-  };
-
   const venueLabel =
     session.locationType === 'at_home'
       ? 'At home'
@@ -233,7 +223,7 @@ function SessionCard({ session, onDelete, onEdit, progress, results, jerseys, ph
       ]}
       elevation={0}
     >
-      {/* Top Row: Title, Type Badge, and Edit / Delete Buttons */}
+      {/* Top Row: Title and Edit / Delete Buttons */}
       <View style={styles.cardTopRow}>
         <View style={styles.titleWithBadge}>
           <Text
@@ -243,11 +233,6 @@ function SessionCard({ session, onDelete, onEdit, progress, results, jerseys, ph
           >
             {session.title}
           </Text>
-          <View style={[styles.typeBadge, { backgroundColor: badge.bg }]}>
-            <Text style={[styles.typeBadgeText, { color: badge.text }]}>
-              {badge.label}
-            </Text>
-          </View>
         </View>
 
         {onEdit && !ended && (
@@ -389,10 +374,27 @@ function SessionCard({ session, onDelete, onEdit, progress, results, jerseys, ph
               const result = results.get(`${session.id}:${att.athleteId}`);
               const outcome = result ? sessionOutcome(result, session.drills?.length ?? 0) : null;
               const open = expanded.has(att.athleteId);
+              // Training now: tapping the athlete opens their live session (the same screen they
+              // see, in real time). This list is the only place the coach opens it from.
+              // Afterwards the tap shows how their session went.
+              const liveProgress = progressOf(att.athleteId);
+              const watchLive = liveProgress?.status === 'in_progress' && att.status !== 'absent';
               return (
               <Pressable
                 key={`${att.athleteId}-${idx}`}
-                onPress={() => result && toggleExpanded(att.athleteId)}
+                onPress={() =>
+                  watchLive && liveProgress
+                    ? openLiveAthlete(router, liveProgress, att.athleteName)
+                    : result && toggleExpanded(att.athleteId)
+                }
+                accessibilityRole={watchLive || result ? 'button' : undefined}
+                accessibilityLabel={
+                  watchLive
+                    ? `${att.athleteName}: open live session`
+                    : result
+                      ? `${att.athleteName}: ${open ? 'hide' : 'show'} session details`
+                      : undefined
+                }
                 style={[
                   styles.attendeeCard,
                   { backgroundColor: theme.colors.elevation.level4 },
@@ -416,14 +418,26 @@ function SessionCard({ session, onDelete, onEdit, progress, results, jerseys, ph
                   const p = progressOf(att.athleteId);
                   // Same live status as the coach's Home monitor
                   const presence = athletePresence(att, p);
+                  // Started: tap the status for the athlete's live screen
                   const presenceChip = (
-                    <View style={[styles.syncChip, { backgroundColor: presence.bg }]}>
+                    <Pressable
+                      disabled={!p}
+                      onPress={() => p && openLiveAthlete(router, p, att.athleteName)}
+                      hitSlop={6}
+                      accessibilityRole={p ? 'button' : undefined}
+                      accessibilityLabel={p ? `${presence.label}: open live view` : undefined}
+                      style={({ pressed }) => [
+                        styles.syncChip,
+                        { backgroundColor: presence.bg, opacity: pressed ? 0.7 : 1 },
+                      ]}
+                    >
                       <Icon source={presence.icon} size={12} color={presence.fg} />
                       <Text style={[styles.syncChipText, { color: presence.fg }]}>
                         {presence.label}
                         {presence.detail ? ` · ${presence.detail}` : ''}
                       </Text>
-                    </View>
+                      {p && <Icon source="chevron-right" size={12} color={presence.fg} />}
+                    </Pressable>
                   );
                   if (!p) return presenceChip;
                   // Outside / stopped are in the status above; only "near the edge" is extra
@@ -613,21 +627,34 @@ export default function CoachSessionsScreen() {
   }, [sessionIdsKey, tick, fastTick]);
 
   const [view, setView] = useState<'upcoming' | 'ended'>('upcoming');
-  const activeSessions = sessions.filter((s) => !isSessionEnded(s));
-  const endedSessions = sessions.filter((s) => isSessionEnded(s));
+  // Upcoming: the next one on top. Ended: the most recent on top. (By date and start time:
+  // the date alone left sessions on the same day in any order.)
+  const activeSessions = sessions.filter((s) => !isSessionEnded(s)).sort(compareSessionsBySchedule);
+  const endedSessions = sessions.filter((s) => isSessionEnded(s)).sort((a, b) => compareSessionsBySchedule(b, a));
 
+  const beginRequest = useLatestRequest();
   const loadSessions = useCallback(async (isRefresh = false) => {
+    const isLatest = beginRequest();
     try {
       if (isRefresh) setRefreshing(true);
       const data = await getUpcomingSessions({ force: isRefresh });
-      setSessions(data);
+      if (isLatest()) setSessions(data);
     } catch (err) {
       console.error('Failed to load sessions:', err);
     } finally {
-      setLoading(false);
-      if (isRefresh) setRefreshing(false);
+      if (isLatest()) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
-  }, []);
+  }, [beginRequest]);
+
+  // Another team picked (on any coach screen): its sessions replace these at once
+  useActiveTeamChange(() => {
+    setSessions([]);
+    setLoading(true);
+    loadSessions(false);
+  });
 
   useFocusEffect(
     useCallback(() => {
@@ -671,7 +698,7 @@ export default function CoachSessionsScreen() {
   return (
     <SafeAreaView edges={['top']} style={[styles.safeArea, { backgroundColor: theme.colors.background }]}>
       <View style={styles.wrapper}>
-        <ScreenHeader title="Sessions" />
+        <ScreenHeader title="Sessions" right={<TeamSwitcher />} />
 
         {!loading && sessions.length > 0 && (
           <SegmentedButtons
@@ -826,15 +853,6 @@ const styles = StyleSheet.create({
   sessionTitle: {
     fontWeight: '700',
     flexShrink: 1,
-  },
-  typeBadge: {
-    borderRadius: 12,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-  },
-  typeBadgeText: {
-    fontSize: 12,
-    fontWeight: '600',
   },
   deleteButton: {
     margin: 0,

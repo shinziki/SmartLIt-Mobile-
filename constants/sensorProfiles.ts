@@ -77,9 +77,7 @@ export const CATEGORY_SENSOR_PROFILE: Record<DrillCategory, SensorProfile> = {
   'Warm-up': 'run',
   Running: 'run',
   Strength: 'reps',
-  Jumping: 'jump',
   Plyometrics: 'plyo',
-  Agility: 'lateral',
   'Cool-down': 'recovery',
 };
 

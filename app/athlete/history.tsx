@@ -11,8 +11,19 @@ import {
 import { computeWorkload, getAcwrZone, getSessionIntensity } from '@/lib/workload';
 import { useFocusEffect } from '@react-navigation/native';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { RefreshControl, StyleSheet, View } from 'react-native';
-import { ActivityIndicator, Card, Icon, SegmentedButtons, Text, TouchableRipple, useTheme } from 'react-native-paper';
+import { RefreshControl, ScrollView, StyleSheet, View } from 'react-native';
+import {
+  ActivityIndicator,
+  Card,
+  Icon,
+  IconButton,
+  Modal,
+  Portal,
+  SegmentedButtons,
+  Text,
+  TouchableRipple,
+  useTheme,
+} from 'react-native-paper';
 import GrowBar from '@/components/ui/GrowBar';
 import { Banner, EmptyState, M3Card, ScreenHeader } from '@/components/ui/m3';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -472,85 +483,176 @@ const sessionStyles = StyleSheet.create({
   statValueRow: { flexDirection: 'row', alignItems: 'baseline' },
 });
 
-// ─── Date Grouping ───────────────────────────────────────────
+// ─── Month Grouping ──────────────────────────────────────────
 
-interface DateGroupData {
+interface MonthGroupData {
   key: string;
   label: string;
   records: SessionMetricRecord[];
   totalLoad: number;
+  totalSeconds: number;
 }
 
-function dayKey(d: Date): string {
-  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
-}
+/** Newest first; a record whose time can't be read goes last (it used to scramble the order). */
+const completedTime = (r: { completedAt?: string | null }) => {
+  const t = r.completedAt ? Date.parse(r.completedAt) : NaN;
+  return Number.isNaN(t) ? -Infinity : t;
+};
+const newestFirst = (a: { completedAt?: string | null }, b: { completedAt?: string | null }) =>
+  completedTime(b) - completedTime(a) || 0;
 
-function groupByDate(records: SessionMetricRecord[]): DateGroupData[] {
-  const sorted = [...records].sort(
-    (a, b) => new Date(b.completedAt).getTime() - new Date(a.completedAt).getTime()
-  );
+function groupByMonth(records: SessionMetricRecord[]): MonthGroupData[] {
+  const sorted = [...records].sort(newestFirst);
   const now = new Date();
-  const todayKey = dayKey(now);
-  const yesterday = new Date(now);
-  yesterday.setDate(now.getDate() - 1);
-  const yesterdayKey = dayKey(yesterday);
-
-  const map = new Map<string, DateGroupData>();
+  const map = new Map<string, MonthGroupData>();
   for (const r of sorted) {
     const d = new Date(r.completedAt);
     const valid = !isNaN(d.getTime());
-    const key = valid ? dayKey(d) : 'unknown';
+    const key = valid ? `${d.getFullYear()}-${d.getMonth() + 1}` : 'unknown';
     let g = map.get(key);
     if (!g) {
       const label = !valid
         ? 'Unknown date'
-        : key === todayKey
-          ? 'Today'
-          : key === yesterdayKey
-            ? 'Yesterday'
-            : d.toLocaleDateString(undefined, {
-              weekday: 'short',
-              month: 'short',
-              day: 'numeric',
-              year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric',
-            });
-      g = { key, label, records: [], totalLoad: 0 };
+        : d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth()
+          ? 'This month'
+          : d.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+      g = { key, label, records: [], totalLoad: 0, totalSeconds: 0 };
       map.set(key, g);
     }
     g.records.push(r);
     g.totalLoad += r.playerLoadAU;
+    g.totalSeconds += r.totalSeconds;
   }
   return Array.from(map.values());
 }
 
-function DateGroup({
+// ─── Session summary row (tap for details) ───────────────────
+
+function SessionSummaryRow({
+  record,
+  onPress,
+}: {
+  record: SessionMetricRecord;
+  onPress: () => void;
+}) {
+  const theme = useTheme();
+  const date = formatDate(record.completedAt);
+  const intensity = getSessionIntensity(record);
+  const weekday = (() => {
+    const d = new Date(record.completedAt);
+    return isNaN(d.getTime()) ? '' : d.toLocaleDateString(undefined, { weekday: 'short' });
+  })();
+
+  return (
+    <TouchableRipple
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityLabel={`${record.sessionTitle}, ${weekday} ${date.month} ${date.day}, ${Math.round(record.playerLoadAU)} AU. Show details`}
+    >
+      <View style={summaryStyles.row}>
+        <View style={[summaryStyles.dateBadge, { backgroundColor: theme.colors.primaryContainer }]}>
+          <Text style={{ color: theme.colors.onPrimaryContainer, fontSize: 16, fontWeight: '700', lineHeight: 18 }}>
+            {date.day}
+          </Text>
+          <Text style={{ color: theme.colors.onPrimaryContainer, fontSize: 10, fontWeight: '600' }}>
+            {weekday.toUpperCase()}
+          </Text>
+        </View>
+
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <Text
+            variant="titleSmall"
+            numberOfLines={1}
+            style={{ color: theme.colors.onSurface, fontWeight: '700' }}
+          >
+            {record.sessionTitle}
+          </Text>
+          <View style={summaryStyles.metaRow}>
+            {intensity ? (
+              <View style={[summaryStyles.intensityDot, { backgroundColor: intensity.color }]} />
+            ) : null}
+            <Text
+              variant="bodySmall"
+              numberOfLines={1}
+              style={{ color: theme.colors.onSurfaceVariant, flexShrink: 1 }}
+            >
+              {date.time} · {formatDuration(record.totalSeconds)}
+              {intensity ? ` · ${intensity.label}` : ''}
+            </Text>
+            {record.pending ? (
+              <Icon source="cloud-upload-outline" size={14} color={theme.colors.tertiary} />
+            ) : null}
+          </View>
+        </View>
+
+        <View style={summaryStyles.loadBlock}>
+          <Text style={{ color: theme.colors.primary, fontSize: 18, fontWeight: '800', lineHeight: 22 }}>
+            {Math.round(record.playerLoadAU)}
+          </Text>
+          <Text variant="labelSmall" style={{ color: theme.colors.onSurfaceVariant }}>
+            AU
+          </Text>
+        </View>
+        <Icon source="chevron-right" size={20} color={theme.colors.onSurfaceVariant} />
+      </View>
+    </TouchableRipple>
+  );
+}
+
+const summaryStyles = StyleSheet.create({
+  row: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+  },
+  dateBadge: {
+    width: 42,
+    height: 44,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  metaRow: { flexDirection: 'row', alignItems: 'center', gap: 5, marginTop: 2 },
+  intensityDot: { width: 7, height: 7, borderRadius: 4 },
+  loadBlock: { alignItems: 'flex-end', minWidth: 36 },
+});
+
+// ─── Month group ─────────────────────────────────────────────
+
+function MonthGroup({
   group,
   expanded,
   onToggle,
+  onOpenSession,
 }: {
-  group: DateGroupData;
+  group: MonthGroupData;
   expanded: boolean;
   onToggle: () => void;
+  onOpenSession: (r: SessionMetricRecord) => void;
 }) {
   const theme = useTheme();
   const count = group.records.length;
   return (
-    <View style={{ gap: 12 }}>
+    <View style={[groupStyles.container, { backgroundColor: theme.colors.elevation.level2 }]}>
       <TouchableRipple
         onPress={onToggle}
-        borderless
-        style={[groupStyles.header, { backgroundColor: theme.colors.elevation.level2 }]}
         accessibilityRole="button"
         accessibilityState={{ expanded }}
         accessibilityLabel={`${group.label}, ${count} session${count === 1 ? '' : 's'}, ${expanded ? 'collapse' : 'expand'}`}
       >
         <View style={groupStyles.headerInner}>
+          <View style={[groupStyles.monthIcon, { backgroundColor: theme.colors.secondaryContainer }]}>
+            <Icon source="calendar-month" size={20} color={theme.colors.onSecondaryContainer} />
+          </View>
           <View style={{ flex: 1 }}>
-            <Text variant="titleSmall" style={{ color: theme.colors.onSurface, fontWeight: '700' }}>
+            <Text variant="titleMedium" style={{ color: theme.colors.onSurface, fontWeight: '700' }}>
               {group.label}
             </Text>
             <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }}>
-              {count} session{count === 1 ? '' : 's'} · {Math.round(group.totalLoad)} AU
+              {count} session{count === 1 ? '' : 's'} · {formatDuration(group.totalSeconds)} ·{' '}
+              {Math.round(group.totalLoad).toLocaleString()} AU
             </Text>
           </View>
           <Icon
@@ -562,21 +664,74 @@ function DateGroup({
       </TouchableRipple>
       {expanded &&
         group.records.map((r) => (
-          <SessionCard key={r.id} record={r} />
+          <View key={r.id}>
+            <View style={[groupStyles.divider, { backgroundColor: theme.colors.outlineVariant }]} />
+            <SessionSummaryRow record={r} onPress={() => onOpenSession(r)} />
+          </View>
         ))}
     </View>
   );
 }
 
 const groupStyles = StyleSheet.create({
-  header: { borderRadius: 16 },
+  container: { borderRadius: 20, overflow: 'hidden' },
   headerInner: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 14,
+    gap: 12,
   },
+  monthIcon: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  divider: { height: StyleSheet.hairlineWidth, marginLeft: 68 },
+});
+
+// ─── Session detail sheet ────────────────────────────────────
+
+function SessionDetailModal({
+  record,
+  onDismiss,
+}: {
+  record: SessionMetricRecord | null;
+  onDismiss: () => void;
+}) {
+  const theme = useTheme();
+  return (
+    <Portal>
+      <Modal
+        visible={record !== null}
+        onDismiss={onDismiss}
+        contentContainerStyle={[detailStyles.container, { backgroundColor: theme.colors.background }]}
+      >
+        <View style={detailStyles.header}>
+          <Text variant="titleMedium" style={{ flex: 1, color: theme.colors.onSurface, fontWeight: '700' }}>
+            Session details
+          </Text>
+          <IconButton icon="close" size={22} onPress={onDismiss} accessibilityLabel="Close details" />
+        </View>
+        <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 4 }}>
+          {record ? <SessionCard record={record} /> : null}
+        </ScrollView>
+      </Modal>
+    </Portal>
+  );
+}
+
+const detailStyles = StyleSheet.create({
+  container: {
+    marginHorizontal: 16,
+    borderRadius: 24,
+    padding: 12,
+    paddingTop: 4,
+    maxHeight: '85%',
+  },
+  header: { flexDirection: 'row', alignItems: 'center', paddingLeft: 8 },
 });
 
 // ─── Main Screen ─────────────────────────────────────────────
@@ -600,9 +755,7 @@ export default function HistoryScreen() {
       // A result waiting to upload, unless the server already has it
       const onServer = new Set(server.map((r) => new Date(r.completedAt).getTime()));
       const waiting = pending.filter((r) => !onServer.has(new Date(r.completedAt).getTime()));
-      return [...waiting, ...server].sort(
-        (a, b) => new Date(b.completedAt).getTime() - new Date(a.completedAt).getTime()
-      );
+      return [...waiting, ...server].sort(newestFirst);
     });
     setError(err ?? null);
     setLoading(false);
@@ -619,8 +772,9 @@ export default function HistoryScreen() {
   useEffect(() => subscribeLocalResults(() => load()), [load]);
 
   const weeklyBuckets = useMemo(() => buildWeeklyLoad(records), [records]);
-  const groups = useMemo(() => groupByDate(records), [records]);
+  const groups = useMemo(() => groupByMonth(records), [records]);
   const [expandedMap, setExpandedMap] = useState<Record<string, boolean>>({});
+  const [selected, setSelected] = useState<SessionMetricRecord | null>(null);
   const [trendView, setTrendView] = useState<'load' | 'performance'>('load');
 
   return (
@@ -669,19 +823,21 @@ export default function HistoryScreen() {
           <EmptyState icon="history" title="No sessions yet" body="Sessions you finish with your watch show up here." style={{ paddingTop: 48 }} />
         ) : (
           groups.map((g, i) => {
-            // Most recent day is expanded by default; others collapsed.
+            // Most recent month is expanded by default; older months collapsed.
             const expanded = expandedMap[g.key] ?? i === 0;
             return (
-              <DateGroup
+              <MonthGroup
                 key={g.key}
                 group={g}
                 expanded={expanded}
                 onToggle={() => setExpandedMap((prev) => ({ ...prev, [g.key]: !expanded }))}
+                onOpenSession={setSelected}
               />
             );
           })
         )}
       </RevealScrollView>
+      <SessionDetailModal record={selected} onDismiss={() => setSelected(null)} />
     </SafeAreaView>
   );
 }

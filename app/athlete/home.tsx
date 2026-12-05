@@ -12,11 +12,11 @@ import WatchReadinessModal, { WatchTrackingCard } from '@/components/WatchReadin
 import { getJerseyNumbersByAthlete } from '@/lib/coachService';
 import { DeviceLink, getActiveDeviceLink } from '@/lib/deviceLink';
 import { getProfilePhotoUrl } from '@/lib/profilePhoto';
-import { cancelSessionReminders, scheduleSessionReminders, syncSessionReminders } from '@/lib/sessionReminders';
+import { cancelSessionReminders, syncSessionReminders } from '@/lib/sessionReminders';
+import { trackingService } from '@/lib/trackingService';
 import {
   DbSession,
   SessionMetricRecord,
-  acceptSession,
   cancelSessionAcceptance,
   fetchAthleteSessionHistory,
   getCurrentAthleteRecord,
@@ -204,7 +204,6 @@ export default function AthleteHomeScreen() {
   const [showWatchModal, setShowWatchModal] = useState(false);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [accepting, setAccepting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   // The card whose details are open
   const [detail, setDetail] = useState<DetailContent | null>(null);
@@ -248,7 +247,11 @@ export default function AthleteHomeScreen() {
         }).catch(() => undefined);
       }
       // "Your session is starting" reminders, even with the app closed
-      syncSessionReminders(sessions, athlete?.id, finishedIds).catch(() => undefined);
+      // (none for the session being trained right now)
+      const running = trackingService.getState();
+      const noReminders = new Set(finishedIds);
+      if (running.isActive && running.sessionId) noReminders.add(String(running.sessionId));
+      syncSessionReminders(sessions, athlete?.id, noReminders).catch(() => undefined);
     } catch (err) {
       console.error('Failed to load athlete home data:', err);
     } finally {
@@ -263,39 +266,13 @@ export default function AthleteHomeScreen() {
     }, [loadData])
   );
 
-  const handleAcceptSession = async () => {
+  // Checking in happens only on the Check-in screen: it confirms the athlete is inside the
+  // venue area, that check-in is open, and their face. "Accept session" here wrote the same
+  // attendance record with none of those checks, so athletes far from the venue showed up
+  // as checked in for the coach (pilot 2026-11-26).
+  const handleAcceptSession = () => {
     if (!upcomingSession) return;
-
-    if (!athleteRecord) {
-      Alert.alert('Error', 'Unable to retrieve your athlete ID. Please re-login.');
-      return;
-    }
-
-    setAccepting(true);
-    try {
-      const res = await acceptSession(upcomingSession.id, {
-        athleteId: athleteRecord.id,
-        athleteName: athleteRecord.fullName,
-        username: athleteRecord.username,
-      });
-
-      if (res.success && res.session) {
-        setUpcomingSession(res.session);
-        scheduleSessionReminders(res.session).catch(() => undefined);
-
-        if (athleteRecord.userId) {
-          const link = await getActiveDeviceLink(athleteRecord.userId);
-          setDeviceLink(link);
-        }
-
-        // Next step: make sure the watch is ready to record the session
-        setShowWatchModal(true);
-      }
-    } catch (err: any) {
-      Alert.alert('Error', err.message || 'Failed to accept session.');
-    } finally {
-      setAccepting(false);
-    }
+    router.push('/athlete/check-in' as any);
   };
 
   const handleCancelAcceptance = () => {
@@ -474,7 +451,7 @@ export default function AthleteHomeScreen() {
     const tracked = new Set(history.filter((r) => r.sessionId != null).map((r) => String(r.sessionId)));
     const past = allSessions
       .filter((x) => x.date >= from && x.date < today)
-      .sort((a, b) => b.date.localeCompare(a.date));
+      .sort((a, b) => compareSessionsBySchedule(b, a)); // most recent first (date and time)
     const rows: DetailRow[] = past.map((x) => {
       const mine = x.acceptedAthletes.find((a) => a.athleteId === athleteRecord?.id);
       const trained = tracked.has(String(x.id));
@@ -688,13 +665,11 @@ export default function AthleteHomeScreen() {
               ) : (
                 <Button
                   mode="contained"
-                  icon="check"
+                  icon="map-marker-check-outline"
                   onPress={handleAcceptSession}
-                  loading={accepting}
-                  disabled={accepting}
                   contentStyle={{ height: 48 }}
                 >
-                  Accept session
+                  Check in
                 </Button>
               )}
             </View>

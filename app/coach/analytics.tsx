@@ -1,5 +1,7 @@
 import { useFocusEffect } from '@react-navigation/native';
-import { useRouter } from 'expo-router';
+import TeamSwitcher from '@/components/coach/TeamSwitcher';
+import { openAthleteDetail } from '@/lib/athleteDetailModal';
+import { useActiveTeamChange, useLatestRequest } from '@/lib/coachTeams';
 import React, { useCallback, useMemo, useState } from 'react';
 import { Pressable, RefreshControl, ScrollView, StyleSheet, View } from 'react-native';
 import { ActivityIndicator, Checkbox, SegmentedButtons, Text, useTheme } from 'react-native-paper';
@@ -74,7 +76,6 @@ export default function CoachAnalyticsScreen() {
   const theme = useTheme();
   const tones = useTones();
   const PRIMARY = theme.colors.primary;
-  const router = useRouter();
   const [raw, setRaw] = useState<AnalyticsRaw | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -84,16 +85,30 @@ export default function CoachAnalyticsScreen() {
   const [sortKey, setSortKey] = useState<SortKey>('load');
   const [picked, setPicked] = useState<number[]>([]);
 
+  const beginRequest = useLatestRequest();
   const load = useCallback(async () => {
+    const isLatest = beginRequest();
     try {
-      setRaw(await loadAnalyticsData());
+      const data = await loadAnalyticsData();
+      if (!isLatest()) return;
+      setRaw(data);
       setError(null);
     } catch (err: any) {
-      setError(err?.message ?? 'Could not load analytics.');
+      if (isLatest()) setError(err?.message ?? 'Could not load analytics.');
     } finally {
-      setRefreshing(false);
+      if (isLatest()) setRefreshing(false);
     }
-  }, []);
+  }, [beginRequest]);
+
+  // Another team picked (on any coach screen): recompute for it at once; filters and
+  // compared athletes belonged to the old team
+  useActiveTeamChange(() => {
+    setRaw(null);
+    setError(null);
+    setTeam(null);
+    setPicked([]);
+    load();
+  });
 
   useFocusEffect(
     useCallback(() => {
@@ -121,12 +136,11 @@ export default function CoachAnalyticsScreen() {
   const maxSort = Math.max(1, ...compare.map((r) => sortValue(r, sortKey) ?? 0));
   const pickedRows = compare.filter((r) => picked.includes(r.athlete.id));
   const toggle = (id: number) => setPicked((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id].slice(-4)));
-  const openAthlete = (r: CompareRow) =>
-    router.push({ pathname: '/coach/athlete-detail', params: { id: String(r.athlete.id), name: r.athlete.name } } as any);
+  const openAthlete = (r: CompareRow) => openAthleteDetail({ id: r.athlete.id, name: r.athlete.name });
 
   return (
     <SafeAreaView edges={['top']} style={[styles.safe, { backgroundColor: theme.colors.background }]}>
-      <ScreenHeader title="Analytics" />
+      <ScreenHeader title="Analytics" right={<TeamSwitcher />} />
       <RevealScrollView
         contentContainerStyle={styles.content}
         refreshControl={<RefreshControl refreshing={refreshing} colors={[PRIMARY]} onRefresh={() => { setRefreshing(true); load(); }} />}

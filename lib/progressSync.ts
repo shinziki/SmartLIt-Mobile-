@@ -1,3 +1,4 @@
+import { liveDetailOf } from './liveDetail';
 import { recordSessionProgress } from './sessionService';
 import { LiveTrackingState, trackingService } from './trackingService';
 
@@ -11,12 +12,24 @@ import { LiveTrackingState, trackingService } from './trackingService';
  * snapshot is sent by trackingService.stopTracking().
  */
 
-// Every 30 s while training (heart rate etc.), and immediately on any change below
-const HEARTBEAT_MS = 30_000;
+// Every 10 s while training (heart rate, time, load for the coach's live view on the phone
+// and the web portal), and immediately on any change below
+const HEARTBEAT_MS = 10_000;
+/**
+ * A new rep, jump, set or step count reaches the coach's live athlete view this soon
+ * (not only with the 10 s heartbeat), at most this often.
+ */
+const COUNT_UPDATE_MS = 3_000;
+
+/** What the coach's live view counts: a change here is sent within COUNT_UPDATE_MS. */
+function countsKey(s: LiveTrackingState): string {
+  const m = s.activeDrillMetrics;
+  return `${m?.jumps}|${m?.reps}|${Math.floor((m?.steps ?? 0) / 10)}|${s.setsDone}|${s.setTaps}|${s.isMoving}`;
+}
 
 function snapshotKey(s: LiveTrackingState): string {
   // A boundary change (e.g. athlete walked outside) is sent immediately for the coach
-  return `${s.sessionId}|${s.startedAt}|${s.completedDrills.length}|${s.currentDrillIndex}|${s.boundaryStatus}|${s.verifyStatus}|${s.verifyFails}|${s.isWatchOnWrist}|${s.isWatchConnected}|${s.isPaused}|${s.watchLocked}|${s.supervision}|${s.supervisionRequestedAt}`;
+  return `${s.sessionId}|${s.startedAt}|${s.completedDrills.length}|${s.currentDrillIndex}|${s.boundaryStatus}|${s.verifyStatus}|${s.verifyFails}|${s.isWatchOnWrist}|${s.isWatchConnected}|${s.isPaused}|${s.isResting}|${s.watchLocked}|${s.supervision}|${s.supervisionRequestedAt}`;
 }
 
 function canSync(s: LiveTrackingState): s is LiveTrackingState & { athleteId: number } {
@@ -56,12 +69,15 @@ function send(s: LiveTrackingState & { athleteId: number }) {
     },
     // Jump-like movements the watch didn't count (arm swing / no heart-rate rise)
     jumpsRejected: s.watchJumpsRejected,
+    // The athlete's live screen in numbers, for the coach's live athlete view
+    liveDetail: liveDetailOf(s),
   }).catch(() => undefined);
 }
 
 /** Starts watching the tracking service. Returns a function that stops it. */
 export function startProgressSync(): () => void {
   let lastKey = '';
+  let lastCounts = '';
   let lastSentAt = 0;
 
   const unsubscribe = trackingService.subscribe((s) => {
@@ -70,8 +86,10 @@ export function startProgressSync(): () => void {
       return;
     }
     const key = snapshotKey(s);
-    if (key !== lastKey) {
+    const counts = countsKey(s);
+    if (key !== lastKey || (counts !== lastCounts && Date.now() - lastSentAt >= COUNT_UPDATE_MS)) {
       lastKey = key;
+      lastCounts = counts;
       lastSentAt = Date.now();
       send(s);
     }

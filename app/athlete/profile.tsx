@@ -18,7 +18,7 @@ import {
 } from '@/lib/sessionService';
 import { formatDateTime, formatDuration, promptExport } from '@/lib/exportReport';
 import { signOutOnThisPhone } from '@/lib/authRole';
-import { maskName } from '@/lib/privacy';
+import { hashPassword, maskName } from '@/lib/privacy';
 import { supabase } from '@/lib/supabase';
 import Constants from 'expo-constants';
 import { useFocusEffect, useRouter } from 'expo-router';
@@ -46,6 +46,7 @@ import {
 } from 'react-native-paper';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { RevealScrollView } from '@/components/ui/Reveal';
+import { WatchRecordingsSender } from '@/components/profile/WatchRecordingsSender';
 
 // ─── Helpers ─────────────────────────────────────────────────
 
@@ -285,6 +286,15 @@ export default function ProfileScreen() {
     try {
       const { error } = await supabase.auth.updateUser({ password: newPw });
       if (error) throw error;
+      // The sign-in screen checks this copy too: keep it the same (it was left with the old
+      // password, so the new one was refused at the next sign-in)
+      if (athleteId != null) {
+        const passwordHash = hashPassword(newPw);
+        await supabase
+          .from('tbl_athletes')
+          .update({ password: passwordHash, confirmPassword: passwordHash })
+          .eq('id', athleteId);
+      }
       setPwVisible(false);
       setNewPw('');
       setConfirmPw('');
@@ -578,6 +588,12 @@ export default function ProfileScreen() {
                 subtitle="How your data is used"
                 onPress={() => setSection('privacy')}
               />
+              <MenuRow
+                icon="backup-restore"
+                title="Backup & restore"
+                subtitle="Save your data to a file, or put back deleted records"
+                onPress={() => router.push('/athlete/backup' as any)}
+              />
             </MenuGroup>
 
             <AppearanceSelector />
@@ -665,7 +681,12 @@ export default function ProfileScreen() {
                     Unlink
                   </Button>
                 </View>
-              ) : (
+              ) : null}
+              {/* Test (debug) watch builds only: their raw recordings, for the developers */}
+              {deviceLink?.watch_node_id ? (
+                <WatchRecordingsSender watchNodeId={deviceLink.watch_node_id} athleteName={athleteName} />
+              ) : null}
+              {deviceLink ? null : (
                 <Button
                   mode="contained"
                   icon="watch"
