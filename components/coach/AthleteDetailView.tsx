@@ -19,6 +19,15 @@ import {
 } from 'react-native-paper';
 import GrowBar from '@/components/ui/GrowBar';
 import { moveAthleteToTeam, removeAthleteFromTeam, useCoachTeams } from '@/lib/coachTeams';
+import {
+  ARCHIVE_REASONS,
+  ArchiveReason,
+  ArchiveStatus,
+  archiveAthlete,
+  archiveStatusText,
+  getArchiveStatus,
+  restoreAthlete,
+} from '@/lib/athleteArchive';
 
 import { READINESS_COLORS, READINESS_TONE } from '@/components/coach/readiness';
 import { Banner, EmptyState, Initials, ListGroup, ListRow, M3Card, ScreenHeader, SectionHeader, StatTile, StatusChip, TileGrid } from '@/components/ui/m3';
@@ -113,6 +122,11 @@ export default function AthleteDetailView({ id, name, jersey, photo, mode, onClo
   const [teamChoice, setTeamChoice] = useState<number | null>(null);
   const [savingTeam, setSavingTeam] = useState(false);
   const [tab, setTab] = useState<'overview' | 'sessions' | 'profile'>('overview');
+  // Archived (withdrawn / season finished): history stays, off the active roster
+  const [archive, setArchive] = useState<ArchiveStatus | null>(null);
+  const [archiveDialogOpen, setArchiveDialogOpen] = useState(false);
+  const [archiveReason, setArchiveReason] = useState<ArchiveReason>('season_finished');
+  const [savingArchive, setSavingArchive] = useState(false);
 
   // This screen stays loaded between visits: when another athlete is opened, clear the
   // previous athlete's data first so it never shows under the new name
@@ -124,6 +138,7 @@ export default function AthleteDetailView({ id, name, jersey, photo, mode, onClo
     setError(null);
     setExpanded(null);
     setTab('overview');
+    setArchive(null);
     setLoading(true);
   }, [id, jersey]);
 
@@ -131,6 +146,7 @@ export default function AthleteDetailView({ id, name, jersey, photo, mode, onClo
     try {
       getAthleticProfile(Number(id)).then(setAthletic).catch(() => undefined);
       getInjuries(Number(id)).then(setInjuries).catch(() => undefined);
+      getArchiveStatus(Number(id)).then(setArchive).catch(() => undefined);
       setSessions(await getAthleteSessions(Number(id)));
       setError(null);
     } catch (err: any) {
@@ -201,6 +217,44 @@ export default function AthleteDetailView({ id, name, jersey, photo, mode, onClo
               Alert.alert('Could not remove the athlete', err?.message ?? 'Please try again.');
             } finally {
               setSavingTeam(false);
+            }
+          },
+        },
+      ]
+    );
+  };
+
+  // Withdrawn or season finished: off the roster, records kept, can be restored
+  const saveArchive = async () => {
+    setSavingArchive(true);
+    try {
+      await archiveAthlete(athleteId, archiveReason);
+      setArchive(await getArchiveStatus(athleteId));
+      setArchiveDialogOpen(false);
+    } catch (err: any) {
+      Alert.alert('Could not archive the athlete', err?.message ?? 'Please try again.');
+    } finally {
+      setSavingArchive(false);
+    }
+  };
+
+  const confirmRestore = () => {
+    Alert.alert(
+      'Restore to the roster?',
+      `${name || 'The athlete'} will be back on your active roster and can check in to sessions again.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Restore',
+          onPress: async () => {
+            setSavingArchive(true);
+            try {
+              await restoreAthlete(athleteId);
+              setArchive(null);
+            } catch (err: any) {
+              Alert.alert('Could not restore the athlete', err?.message ?? 'Please try again.');
+            } finally {
+              setSavingArchive(false);
             }
           },
         },
@@ -313,6 +367,24 @@ export default function AthleteDetailView({ id, name, jersey, photo, mode, onClo
             ) : null}
           </Dialog.Actions>
         </Dialog>
+        <Dialog visible={archiveDialogOpen} onDismiss={() => !savingArchive && setArchiveDialogOpen(false)}>
+          <Dialog.Title>Archive athlete</Dialog.Title>
+          <Dialog.Content>
+            <Text variant="bodyMedium" style={{ marginBottom: 8 }}>
+              {name || 'The athlete'} leaves your active roster, team stats and session alerts, and can’t check in to
+              new sessions. Their sessions and records stay here, and you can restore them anytime.
+            </Text>
+            <RadioButton.Group onValueChange={(v) => setArchiveReason(v as ArchiveReason)} value={archiveReason}>
+              {ARCHIVE_REASONS.map((r) => (
+                <RadioButton.Item key={r.value} label={r.label} value={r.value} disabled={savingArchive} />
+              ))}
+            </RadioButton.Group>
+          </Dialog.Content>
+          <Dialog.Actions>
+            <Button onPress={() => setArchiveDialogOpen(false)} disabled={savingArchive}>Cancel</Button>
+            <Button onPress={saveArchive} loading={savingArchive} disabled={savingArchive}>Archive</Button>
+          </Dialog.Actions>
+        </Dialog>
         <Dialog visible={jerseyDialogOpen} onDismiss={() => !savingJersey && setJerseyDialogOpen(false)}>
           <Dialog.Title>Jersey number</Dialog.Title>
           <Dialog.Content>
@@ -382,6 +454,16 @@ export default function AthleteDetailView({ id, name, jersey, photo, mode, onClo
             />
           }
         >
+          {archive && (
+            <Banner
+              icon="archive-outline"
+              tone="info"
+              title={`Archived · ${archiveStatusText(archive)}`}
+              text="Off your active roster and session alerts; can't check in to new sessions. Their records stay here."
+              action={{ label: 'Restore', onPress: confirmRestore, loading: savingArchive }}
+            />
+          )}
+
           {/* ─── At a glance ─── */}
           <TileGrid>
             <StatTile
@@ -575,6 +657,27 @@ export default function AthleteDetailView({ id, name, jersey, photo, mode, onClo
                     setTeamDialogOpen(true);
                   }}
                   right={<Text variant="labelLarge" style={{ color: theme.colors.primary }}>Change</Text>}
+                  chevron={false}
+                />
+                <ListRow
+                  icon="archive-outline"
+                  title="Roster status"
+                  subtitle={archive ? `Archived · ${archiveStatusText(archive)}` : 'Active'}
+                  onPress={
+                    savingArchive
+                      ? undefined
+                      : archive
+                        ? confirmRestore
+                        : () => {
+                            setArchiveReason('season_finished');
+                            setArchiveDialogOpen(true);
+                          }
+                  }
+                  right={
+                    <Text variant="labelLarge" style={{ color: theme.colors.primary }}>
+                      {archive ? 'Restore' : 'Archive'}
+                    </Text>
+                  }
                   chevron={false}
                 />
                 <ListRow icon="basketball" title="Position" right={<Value text={athletic?.position || '—'} />} />

@@ -1,6 +1,7 @@
 import { saveSignedInRole } from '@/lib/authRole';
 import { saveCoachLogin } from '@/lib/coachSession';
 import { signInAccount } from '@/lib/accountLookup';
+import { setPendingSignup } from '@/lib/signupVerification';
 import { useRouter } from 'expo-router';
 import React, { useState } from 'react';
 import {
@@ -51,6 +52,13 @@ export default function CoachSignInScreen() {
       // answer signed-out users, and every coach screen needs the Supabase login
       const result = await signInAccount('coach', input, password);
       if (!result.ok) {
+        // Signed up but the email isn't verified yet: on to the code screen
+        if (result.verifyEmail) {
+          setPendingSignup({ role: 'coach', email: result.verifyEmail, password, from: 'sign-in' });
+          setLoading(false);
+          router.push('/verify-email');
+          return;
+        }
         setError(result.message);
         setSnackbarVisible(true);
         setLoading(false);

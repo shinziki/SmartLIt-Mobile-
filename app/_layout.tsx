@@ -40,6 +40,7 @@ function ThemedApp() {
           <Stack.Screen name="coach-register" />
           <Stack.Screen name="coach-forgot-password" />
           <Stack.Screen name="reset-password" />
+          <Stack.Screen name="verify-email" />
           <Stack.Screen name="athlete" />
           <Stack.Screen name="coach" />
         </Stack>

@@ -281,7 +281,9 @@ export default function PersonalInfoCard({
                     <DateTimePicker
                         value={pickerDate}
                         mode="date"
-                        display="default"
+                        // Month / day / year wheels: a birth year is a few flicks away instead of
+                        // paging back through the calendar month by month
+                        display="spinner"
                         maximumDate={new Date()}
                         minimumDate={new Date(1920, 0, 1)}
                         onChange={handleDateChange}

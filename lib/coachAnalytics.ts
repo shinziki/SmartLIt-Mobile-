@@ -2,6 +2,7 @@ import { getAthleteRealNames } from './athleteNames';
 import { computeFatigue, FatigueResult, FatigueSession, hrRecoveryOf } from './fatigue';
 import { supabase } from './supabase';
 import { getActiveTeamId } from './coachTeams';
+import { getArchivedAthletes } from './athleteArchive';
 
 /**
  * Coach analytics (same features as the web Analytics page, Web/src/coach/Analytics.jsx):
@@ -72,7 +73,7 @@ async function selectAthletes(teamId: number | null) {
 
 export async function loadAnalyticsData(): Promise<AnalyticsRaw> {
   const teamId = await getActiveTeamId();
-  const [a, m, s, realNames] = await Promise.all([
+  const [a, m, s, realNames, archived] = await Promise.all([
     selectAthletes(teamId),
     // '*' so the movement columns come along once supabase_movement_metrics.sql has run
     supabase.from('tbl_session_metrics').select('*').order('completed_at', { ascending: false }),
@@ -82,11 +83,13 @@ export async function loadAnalyticsData(): Promise<AnalyticsRaw> {
       .or(`team_id.eq.${teamId ?? -1},team_id.is.null`)
       .order('date', { ascending: false }),
     getAthleteRealNames(),
+    getArchivedAthletes(teamId),
   ]);
   if (a.error) throw a.error;
   if (m.error) throw m.error;
 
-  const athletes: AnalyticsAthlete[] = (a.data ?? []).map((r: any) => {
+  // Archived athletes (withdrawn / season finished) are left out of the team's analytics
+  const athletes: AnalyticsAthlete[] = (a.data ?? []).filter((r: any) => !archived.has(Number(r.id))).map((r: any) => {
     const real = realNames.get(Number(r.id));
     const first = real?.firstName || r.firstName || '';
     const last = real?.lastName || r.lastName || '';

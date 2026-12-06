@@ -1,3 +1,4 @@
+import { getArchivedAthletes } from '@/lib/athleteArchive';
 import AppearanceSelector from '@/components/profile/AppearanceSelector';
 import PersonalInfoCard from '@/components/profile/PersonalInfoCard';
 import ProfileAvatar from '@/components/profile/ProfileAvatar';
@@ -169,11 +170,13 @@ export default function CoachProfileScreen() {
 
         try {
           const teamId = await getActiveTeamId();
-          const [athletesRes, sessions] = await Promise.all([
+          const [athletesRes, sessions, archived] = await Promise.all([
             supabase.from('tbl_athletes').select('*', { count: 'exact', head: true }).eq('team_id', teamId ?? -1),
             getUpcomingSessions(),
+            getArchivedAthletes(teamId),
           ]);
-          setAthleteCount(athletesRes?.count ?? 0);
+          // Active athletes only: archived ones (withdrawn / season finished) aren't counted
+          setAthleteCount(Math.max(0, (athletesRes?.count ?? 0) - archived.size));
 
           const mine = record
             ? (sessions ?? []).filter((s) => Number(s.coachId) === record.id)

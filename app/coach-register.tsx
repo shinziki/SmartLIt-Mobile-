@@ -2,14 +2,18 @@ import PasswordRequirements from '@/components/PasswordRequirements';
 import { consentStatements, PrivacyNoticeSections } from '@/components/PrivacyConsentScreen';
 import { getPasswordError } from '@/lib/passwordValidation';
 import { hasPrivacySchema, PRIVACY_SCHEMA_MISSING_MESSAGE } from '@/lib/accountLookup';
-import { emailHash, hashPassword, maskEmail, maskName, toEmailHash } from '@/lib/privacy';
-import { recordConsent } from '@/lib/privacyConsent';
+import {
+    EMAIL_VERIFICATION_OFF_MESSAGE,
+    emailVerificationEnabled,
+    friendlyAuthError,
+    isExistingAccount,
+    setPendingSignup,
+} from '@/lib/signupVerification';
 import { supabase } from '@/lib/supabase';
 import DateTimePicker, { DateTimePickerEvent } from '@react-native-community/datetimepicker';
 import { useRouter } from 'expo-router';
 import { useState } from 'react';
 import {
-    Alert,
     KeyboardAvoidingView,
     Platform,
     Pressable,
@@ -119,6 +123,15 @@ export default function AthleteRegisterScreen() {
                 return;
             }
 
+            // The account must only become usable after the emailed code: don't create one
+            // while Supabase is set to confirm emails on its own ("Confirm email" off)
+            if ((await emailVerificationEnabled()) === false) {
+                setError(EMAIL_VERIFICATION_OFF_MESSAGE);
+                setSnackbarVisible(true);
+                setLoading(false);
+                return;
+            }
+
             // 2. Register user in Supabase Auth
             const { data: authData, error: signUpError } = await supabase.auth.signUp({
                 email: email.trim(),
@@ -136,65 +149,46 @@ export default function AthleteRegisterScreen() {
                 },
             });
             if (signUpError) {
-                setError(signUpError.message);
+                setError(friendlyAuthError(signUpError.message));
                 setSnackbarVisible(true);
                 setLoading(false);
                 return;
             }
-            // Saving the profile needs a signed-in session (the tables only accept their own
-            // account's row). Accounts are confirmed automatically (supabase_login_sync.sql).
-            if (!authData.session) {
-                const { error: sessionError } = await supabase.auth.signInWithPassword({
-                    email: email.trim(),
-                    password,
-                });
-                if (sessionError) {
-                    setError(`Your account was created but could not be opened: ${sessionError.message}`);
-                    setSnackbarVisible(true);
-                    setLoading(false);
-                    return;
-                }
+            // With "Confirm email" on, Supabase answers an already-confirmed email with a
+            // user that has no identities (and sends nothing)
+            if (isExistingAccount(authData.user)) {
+                setError('An account with this email already exists. Please sign in instead.');
+                setSnackbarVisible(true);
+                setLoading(false);
+                return;
             }
-            // 3. Save profile metadata into your Supabase database table. Names and email
-            // are stored masked (the real values live in Supabase Auth), the password as a hash.
-            const passwordHash = hashPassword(password);
-            const { error: profileError } = await supabase
-                .from('tbl_coaches')
-                .insert({
-                    firstName: maskName(firstName),
-                    middleName: maskName(middleName),
-                    lastName: maskName(lastName),
+            // 3. The profile row and consent are saved once the account is signed in. Email
+            // confirmation on (the normal case): Supabase emailed a 6-digit code and gave no
+            // session, so they're saved on the Verify your email screen after the code.
+            const signup = {
+                role: 'coach' as const,
+                email: cleanEmail,
+                password,
+                profile: {
+                    firstName: firstName.trim(),
+                    middleName: middleName.trim(),
+                    lastName: lastName.trim(),
                     username: username.trim(),
                     birthdate: birthdateStr,
-                    gender: gender,
-                    email: maskEmail(email),
-                    email_hash: emailHash(email),
-                    password: passwordHash,
-                    confirmPassword: passwordHash,
-                    role: 'Coach',
-                });
-            if (profileError) {
-                setError(profileError.message);
-                setSnackbarVisible(true);
-                setLoading(false);
+                    gender,
+                },
+                consentGiven: true,
+            };
+            if (!authData.session) {
+                setPendingSignup({ ...signup, from: 'register' });
+                router.push('/verify-email');
                 return;
             }
-            // 4. The consent given above, so the notice isn't asked again at first sign-in.
-            // Kept under the auth account and under the saved-login id (used when signing
-            // in with the saved login only); uploaded once the coach is signed in.
-            const consentIds = [authData.user?.id, `coach:${toEmailHash(cleanEmail)}`].filter(
-                (id): id is string => !!id
-            );
-            for (const id of consentIds) {
-                await recordConsent(id, true, 'coach').catch(() => undefined);
-            }
-
-            // 5. Notify user and redirect
-            Alert.alert(
-                'Account created',
-                'Your coach account is ready. You can now sign in.',
-                [{ text: 'OK', onPress: () => router.push('/coach-sign-in') }]
-            );
+            // Supabase signed the account in without a code ("Confirm email" off): nothing is
+            // saved, so the account stays unusable until it is verified with a code
+            await supabase.auth.signOut({ scope: 'local' }).catch(() => undefined);
+            setError(EMAIL_VERIFICATION_OFF_MESSAGE);
+            setSnackbarVisible(true);
         } catch (err: any) {
             setError(err.message || 'An unexpected error occurred.');
             setSnackbarVisible(true);
@@ -334,7 +328,9 @@ export default function AthleteRegisterScreen() {
                             <DateTimePicker
                                 value={birthDate || new Date(2000, 0, 1)}
                                 mode="date"
-                                display="default"
+                                // Month / day / year wheels: a birth year is a few flicks away instead of
+                                // paging back through the calendar month by month
+                                display="spinner"
                                 maximumDate={new Date()}
                                 minimumDate={new Date(1920, 0, 1)}
                                 onChange={handleDateChange}

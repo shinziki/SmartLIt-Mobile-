@@ -1,4 +1,5 @@
 import { emailHash, hashPassword, isMaskedEmail, verifyPassword } from './privacy';
+import { finishRegistration, isEmailNotConfirmed, roleOfUser, wasSentSignupCode } from './signupVerification';
 import { supabase } from './supabase';
 
 type AccountTable = 'tbl_athletes' | 'tbl_coaches';
@@ -84,6 +85,8 @@ export async function signInWithAccountPassword(
 ): Promise<{ message: string } | null> {
   const first = await supabase.auth.signInWithPassword({ email, password });
   if (!first.error) return null;
+  // Not verified yet: the emailed code decides, not the table password
+  if (isEmailNotConfirmed(first.error)) return first.error;
 
   const { data: synced, error: syncError } = await supabase.rpc('sa_sync_auth_login', {
     p_role: role,
@@ -144,7 +147,44 @@ export async function accountExists(
 
 export type AccountSignInResult =
   | { ok: true; row: { id: number; [key: string]: any }; email: string }
-  | { ok: false; message: string };
+  /** `verifyEmail`: the password is right but the email isn't verified yet (app/verify-email.tsx). */
+  | { ok: false; message: string; verifyEmail?: string };
+
+const VERIFY_EMAIL_MESSAGE = 'Please verify your email address to finish creating your account.';
+
+/**
+ * No account row for this email: either sign-up is waiting for the emailed code (Supabase
+ * then refuses the password with "Email not confirmed"), or the code was entered but the
+ * profile couldn't be saved then (e.g. the connection dropped). The first goes to the
+ * Verify your email screen; the second is finished here and signs in. Null: no account.
+ */
+async function signInWithoutAccountRow(
+  role: 'athlete' | 'coach',
+  email: string,
+  password: string
+): Promise<AccountSignInResult | null> {
+  const { data, error } = await supabase.auth.signInWithPassword({ email, password });
+  if (isEmailNotConfirmed(error)) return { ok: false, message: VERIFY_EMAIL_MESSAGE, verifyEmail: email };
+  if (error || !data.session) return null;
+  // Only an account confirmed with the emailed code is finished here; one Supabase
+  // confirmed on its own ("Confirm email" off at the time) never had its code checked
+  if (roleOfUser(data.session.user) !== role || !wasSentSignupCode(data.session.user)) {
+    await supabase.auth.signOut({ scope: 'local' }).catch(() => undefined);
+    return null;
+  }
+  const finished = await finishRegistration(role, email, password);
+  if (!finished.ok) {
+    await supabase.auth.signOut({ scope: 'local' }).catch(() => undefined);
+    return { ok: false, message: finished.message };
+  }
+  const table: AccountTable = role === 'athlete' ? 'tbl_athletes' : 'tbl_coaches';
+  const { data: row } = await findAccountByEmail(table, email, '*');
+  if (!row) {
+    await supabase.auth.signOut({ scope: 'local' }).catch(() => undefined);
+    return null;
+  }
+  return { ok: true, row, email };
+}
 
 /**
  * Signs in to Supabase Auth with a username or email, without reading the account
@@ -169,7 +209,18 @@ export async function signInAccount(
     console.warn('[accountLookup] Account check failed:', existsError.message);
     return { ok: false, message: offline };
   }
-  if (!exists) return { ok: false, message: noAccount };
+  if (!exists) {
+    // Signed up but not verified yet (the account row is only saved after the code)
+    if (input.includes('@')) {
+      const pending = await signInWithoutAccountRow(role, input.toLowerCase(), password);
+      if (pending) return pending;
+      return { ok: false, message: noAccount };
+    }
+    return {
+      ok: false,
+      message: `${noAccount} If you just signed up, sign in with your school email to verify it.`,
+    };
+  }
 
   // 2. Real email for the Auth sign-in (the table only keeps a masked one)
   const email = input.includes('@') ? input : await loginEmailForUsername(input, role);
@@ -184,6 +235,9 @@ export async function signInAccount(
   const signInError = await signInWithAccountPassword(role, input, email, password);
   if (signInError) {
     console.warn('[accountLookup] Auth sign-in failed:', signInError.message);
+    if (isEmailNotConfirmed(signInError)) {
+      return { ok: false, message: VERIFY_EMAIL_MESSAGE, verifyEmail: email };
+    }
     if (/invalid login credentials/i.test(signInError.message)) {
       return { ok: false, message: 'Invalid username or password.' };
     }

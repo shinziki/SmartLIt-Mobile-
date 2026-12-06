@@ -1,4 +1,5 @@
 import { signInAccount } from '@/lib/accountLookup';
+import { setPendingSignup } from '@/lib/signupVerification';
 import { saveSignedInRole } from '@/lib/authRole';
 import { useRouter } from 'expo-router';
 import { useState } from 'react';
@@ -48,6 +49,13 @@ export default function AthleteSignInScreen() {
       // don't answer signed-out users (supabase_teams_lockdown.sql)
       const result = await signInAccount('athlete', input, password);
       if (!result.ok) {
+        // Signed up but the email isn't verified yet: on to the code screen
+        if (result.verifyEmail) {
+          setPendingSignup({ role: 'athlete', email: result.verifyEmail, password, from: 'sign-in' });
+          setLoading(false);
+          router.push('/verify-email');
+          return;
+        }
         setError(result.message);
         setSnackbarVisible(true);
         setLoading(false);

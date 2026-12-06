@@ -1,6 +1,7 @@
 import { getAthleteRealNames, realNameOr } from './athleteNames';
 import { supabase } from './supabase';
 import { getActiveTeamId } from './coachTeams';
+import { ArchiveStatus, getArchivedAthletes } from './athleteArchive';
 import { computeWorkload } from './workload';
 import { FatigueResult, computeFatigue, hrRecoveryOf } from './fatigue';
 
@@ -33,10 +34,15 @@ export interface AthleteSummary {
   fatigue: FatigueResult;
   team: string | null;
   position: string | null;
+  /** Set when the coach archived the athlete (withdrawn / season finished) */
+  archive?: ArchiveStatus | null;
 }
 
 export interface TeamOverview {
+  /** Active athletes: archived ones are left out of the roster and every team figure */
   athletes: AthleteSummary[];
+  /** Archived athletes (lib/athleteArchive.ts), newest first; their history stays */
+  archived: AthleteSummary[];
   /** % of expected athlete-session attendance over the last 7 days, null if no sessions */
   attendancePct: number | null;
   attendanceDelta: number | null;
@@ -171,7 +177,7 @@ export async function getTeamOverview(): Promise<TeamOverview> {
   const now = Date.now();
   const since28 = new Date(now - 29 * DAY).toISOString(); // 28 calendar days incl. today
 
-  const [athRes, metRes, realNames] = await Promise.all([
+  const [athRes, metRes, realNames, archivedById] = await Promise.all([
     selectAthletes('id, firstName, lastName, username, gender'),
     supabase
       .from('tbl_session_metrics')
@@ -180,6 +186,7 @@ export async function getTeamOverview(): Promise<TeamOverview> {
       .gte('completed_at', since28)
       .order('completed_at', { ascending: false }),
     getAthleteRealNames(),
+    getActiveTeamId().then(getArchivedAthletes),
   ]);
 
   if (athRes.error) throw athRes.error;
@@ -187,18 +194,20 @@ export async function getTeamOverview(): Promise<TeamOverview> {
   // Only this team's athletes (the coach may run several teams).
   // Metrics table may not exist yet — degrade gracefully.
   const teamAthleteIds = new Set(athleteRows.map((a: any) => Number(a.id)));
-  const metricRows = (metRes.error ? [] : metRes.data ?? []).filter((m: any) =>
+  const allMetricRows = (metRes.error ? [] : metRes.data ?? []).filter((m: any) =>
     teamAthleteIds.has(Number(m.athlete_id))
   );
+  // Team figures count active athletes only
+  const metricRows = allMetricRows.filter((m: any) => !archivedById.has(Number(m.athlete_id)));
 
   const byAthlete = new Map<number, typeof metricRows>();
-  for (const m of metricRows) {
+  for (const m of allMetricRows) {
     const list = byAthlete.get(m.athlete_id) ?? [];
     list.push(m);
     byAthlete.set(m.athlete_id, list);
   }
 
-  const athletes: AthleteSummary[] = athleteRows.map((a: any) => {
+  const everyone: AthleteSummary[] = athleteRows.map((a: any) => {
     const rows = byAthlete.get(a.id) ?? [];
     const acuteRows = rows.filter((r) => now - new Date(r.completed_at).getTime() <= 7 * DAY);
     const wl = computeWorkload(
@@ -244,8 +253,13 @@ export async function getTeamOverview(): Promise<TeamOverview> {
       ),
       team: a.team ?? null,
       position: a.position ?? null,
+      archive: archivedById.get(Number(a.id)) ?? null,
     };
   });
+  const athletes = everyone.filter((a) => !a.archive);
+  const archived = everyone
+    .filter((a) => a.archive)
+    .sort((x, y) => (y.archive?.archivedAt ?? '').localeCompare(x.archive?.archivedAt ?? ''));
 
   // Sort: watch first, then by last load desc
   const order: Record<Readiness, number> = { watch: 0, moderate: 1, ready: 2, baseline: 3, nodata: 4 };
@@ -306,6 +320,7 @@ export async function getTeamOverview(): Promise<TeamOverview> {
 
   return {
     athletes,
+    archived,
     attendancePct,
     attendanceDelta,
     avgLoad: avgThis !== null ? Math.round(avgThis) : null,

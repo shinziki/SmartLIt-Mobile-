@@ -9,13 +9,14 @@ import { Image } from 'expo-image';
 
 import PhotoRequestsCard from '@/components/coach/PhotoRequestsCard';
 import { LiveStatusPill, ReadinessPill } from '@/components/coach/readiness';
-import { Banner, EmptyState, FilterChip, Initials, ListGroup, ListRow, ScreenHeader } from '@/components/ui/m3';
+import { Banner, EmptyState, FilterChip, Initials, ListGroup, ListRow, ScreenHeader, StatusChip } from '@/components/ui/m3';
 import { Reveal, RevealScope } from '@/components/ui/Reveal';
 import { signOutOnThisPhone } from '@/lib/authRole';
 import { clearCoachLogin } from '@/lib/coachSession';
 import TeamSwitcher from '@/components/coach/TeamSwitcher';
 import { openAthleteDetail } from '@/lib/athleteDetailModal';
 import { useActiveTeamChange, useLatestRequest } from '@/lib/coachTeams';
+import { archiveStatusText, subscribeRosterChange } from '@/lib/athleteArchive';
 import { subscribeCoachLive } from '@/lib/coachLive';
 import { getLiveProgressByAthlete, SessionProgress } from '@/lib/sessionService';
 import { getAthletePhotoUrls } from '@/lib/profilePhoto';
@@ -30,8 +31,10 @@ export default function CoachAthletesScreen() {
   const theme = useTheme();
   const router = useRouter();
   const [athletes, setAthletes] = useState<AthleteSummary[]>([]);
+  // Withdrawn / season finished: kept with their history, off the active roster
+  const [archived, setArchived] = useState<AthleteSummary[]>([]);
   const [query, setQuery] = useState('');
-  const [filter, setFilter] = useState<'all' | 'attention' | 'live'>('all');
+  const [filter, setFilter] = useState<'all' | 'attention' | 'live' | 'archived'>('all');
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -78,7 +81,8 @@ export default function CoachAthletesScreen() {
       const overview = await getTeamOverview();
       if (!isLatest()) return;
       setAthletes(overview.athletes);
-      setNameProblem(overview.athletes.some((a) => isMaskedName(a.fullName)) ? getRealNameProblem() : null);
+      setArchived(overview.archived);
+      setNameProblem([...overview.athletes, ...overview.archived].some((a) => isMaskedName(a.fullName)) ? getRealNameProblem() : null);
       setError(null);
     } catch (err: any) {
       console.warn('Error loading athletes:', err);
@@ -94,6 +98,7 @@ export default function CoachAthletesScreen() {
   // Another team picked (on any coach screen): its roster replaces this one at once
   useActiveTeamChange(() => {
     setAthletes([]);
+    setArchived([]);
     setError(null);
     setLoading(true);
     load();
@@ -104,6 +109,13 @@ export default function CoachAthletesScreen() {
       load();
     }, [load])
   );
+
+  // An athlete archived or restored in the details pop-up moves list right away
+  useEffect(() => subscribeRosterChange(() => load()), [load]);
+  // The Archived chip goes away with its last athlete: back to everyone
+  useEffect(() => {
+    if (filter === 'archived' && !loading && archived.length === 0) setFilter('all');
+  }, [filter, loading, archived.length]);
 
   // The saved login has no Supabase session: sign in once more to get one
   const signInAgain = async () => {
@@ -120,7 +132,9 @@ export default function CoachAthletesScreen() {
         ? athletes.filter(needsAttention)
         : filter === 'live'
           ? athletes.filter((a) => live.has(a.id))
-          : athletes;
+          : filter === 'archived'
+            ? archived
+            : athletes;
     if (!q) return base;
     // "23" or "#23" finds the athlete wearing that number
     const num = q.replace(/^#/, '');
@@ -130,12 +144,12 @@ export default function CoachAthletesScreen() {
         a.username.toLowerCase().includes(q) ||
         a.jerseyNumber === num
     );
-  }, [athletes, query, filter, live]);
+  }, [athletes, archived, query, filter, live]);
   const attentionCount = athletes.filter(needsAttention).length;
 
   const renderItem = ({ item, index }: { item: AthleteSummary; index: number }) => {
     const progress = live.get(item.id);
-    const details = [
+    const details = item.archive ? [archiveStatusText(item.archive)] : [
       item.position || item.team || (item.username ? `@${item.username}` : null),
       item.lastLoadAu !== null ? `${item.lastLoadAu} AU last` : 'No sessions yet',
       item.fatigue.score != null ? `Fatigue ${item.fatigue.score}` : null,
@@ -154,12 +168,16 @@ export default function CoachAthletesScreen() {
             )
           }
           right={
+            item.archive ? (
+              <StatusChip icon="archive-outline" label="Archived" />
+            ) : (
             <View style={{ alignItems: 'flex-end', gap: 4 }}>
               <ReadinessPill status={item.readiness} />
               {progress && (
                 <LiveStatusPill progress={progress} />
               )}
             </View>
+            )
           }
           onPress={() =>
             openAthleteDetail({ id: item.id, name: item.fullName, jersey: item.jerseyNumber, photo: photos.get(item.id) })
@@ -195,6 +213,7 @@ export default function CoachAthletesScreen() {
               { key: 'all', label: 'All' },
               { key: 'attention', label: `Needs attention${attentionCount ? ` (${attentionCount})` : ''}` },
               { key: 'live', label: `Training now${live.size ? ` (${live.size})` : ''}` },
+              ...(archived.length ? [{ key: 'archived' as const, label: `Archived (${archived.length})` }] : []),
             ] as const
           ).map((f) => (
             <FilterChip key={f.key} label={f.label} selected={filter === f.key} onPress={() => setFilter(f.key)} />
@@ -254,7 +273,7 @@ export default function CoachAthletesScreen() {
             }
             ListEmptyComponent={
               <EmptyState
-                icon={error ? 'cloud-alert-outline' : filter === 'live' ? 'run' : 'account-group-outline'}
+                icon={error ? 'cloud-alert-outline' : filter === 'live' ? 'run' : filter === 'archived' ? 'archive-outline' : 'account-group-outline'}
                 title={
                   error
                     ? 'Couldn’t load athletes'
@@ -264,7 +283,9 @@ export default function CoachAthletesScreen() {
                         ? 'No one needs attention'
                         : filter === 'live'
                           ? 'No one is training right now'
-                          : 'No athletes yet'
+                          : filter === 'archived'
+                            ? 'No archived athletes'
+                            : 'No athletes yet'
                 }
                 body={error ?? (filter === 'all' && !query ? 'Athletes appear here once they register in the app.' : undefined)}
               />
