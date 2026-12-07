@@ -12,14 +12,15 @@ import { LiveTrackingState, trackingService } from './trackingService';
  * snapshot is sent by trackingService.stopTracking().
  */
 
-// Every 10 s while training (heart rate, time, load for the coach's live view on the phone
-// and the web portal), and immediately on any change below
-const HEARTBEAT_MS = 10_000;
+// Every 5 s while training (heart rate, time, load for the coach's live view on the phone
+// and the web portal), and immediately on any change below. Was 10 s: the coach's live view
+// lagged behind the athlete (demo prep 2026-12-07).
+const HEARTBEAT_MS = 5_000;
 /**
  * A new rep, jump, set or step count reaches the coach's live athlete view this soon
  * (not only with the 10 s heartbeat), at most this often.
  */
-const COUNT_UPDATE_MS = 3_000;
+const COUNT_UPDATE_MS = 1_000;
 
 /** What the coach's live view counts: a change here is sent within COUNT_UPDATE_MS. */
 function countsKey(s: LiveTrackingState): string {
@@ -29,7 +30,7 @@ function countsKey(s: LiveTrackingState): string {
 
 function snapshotKey(s: LiveTrackingState): string {
   // A boundary change (e.g. athlete walked outside) is sent immediately for the coach
-  return `${s.sessionId}|${s.startedAt}|${s.completedDrills.length}|${s.currentDrillIndex}|${s.boundaryStatus}|${s.verifyStatus}|${s.verifyFails}|${s.isWatchOnWrist}|${s.isWatchConnected}|${s.isPaused}|${s.isResting}|${s.watchLocked}|${s.supervision}|${s.supervisionRequestedAt}`;
+  return `${s.sessionId}|${s.startedAt}|${s.endReason}|${s.completedDrills.length}|${s.currentDrillIndex}|${s.boundaryStatus}|${s.verifyStatus}|${s.verifyFails}|${s.isWatchOnWrist}|${s.isWatchConnected}|${s.isPaused}|${s.isResting}|${s.watchLocked}|${s.supervision}|${s.supervisionRequestedAt}`;
 }
 
 function canSync(s: LiveTrackingState): s is LiveTrackingState & { athleteId: number } {
@@ -42,7 +43,10 @@ function send(s: LiveTrackingState & { athleteId: number }) {
   recordSessionProgress({
     sessionId: Number(s.sessionId),
     athleteId: s.athleteId,
-    status: 'in_progress',
+    // Ended (End pressed, plan finished, left the venue): "completed" at once, so the coach's
+    // live view and their "finished" push don't wait for the athlete's RPE rating (the phone
+    // is often in the bag). stopTracking() sends the final numbers after the rating.
+    status: s.endReason ? 'completed' : 'in_progress',
     drillsCompleted: s.completedDrills.length,
     totalDrills: s.drills.length,
     currentDrill: current?.name ?? null,

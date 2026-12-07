@@ -178,8 +178,7 @@ export default function LiveTrackingScreen() {
   const restKindRef = useRef<'set' | 'drill' | null>(null);
   const restStartedAtRef = useRef(0);
 
-  // Ping Watch state
-  const [pinging, setPinging] = useState(false);
+  // Short notice in the watch pill (e.g. "Watch back in the session" after Reconnect)
   const [pingFeedback, setPingFeedback] = useState<string | null>(null);
 
   // Test zone override (no longer set from the screen; kept for the drill timing logic)
@@ -659,21 +658,6 @@ export default function LiveTrackingScreen() {
     return () => pulse.stop();
   }, [isFocused, pulseAnim]);
 
-  const handlePingWatch = async () => {
-    setPinging(true);
-    setPingFeedback('Pinging watch…');
-    try {
-      const res = await pingWatch(watchNodeId, (status) => setPingFeedback(status));
-      setPingFeedback(`✓ Responded ${res.rttMs}ms (Vibrated)`);
-      setTimeout(() => setPingFeedback(null), 4000);
-    } catch (err: any) {
-      setPingFeedback('⚠ Watch not responding');
-      setTimeout(() => setPingFeedback(null), 4000);
-    } finally {
-      setPinging(false);
-    }
-  };
-
   /** The watch is back in the session: lift the hold and carry on together. */
   const finishResync = () => {
     notInSessionStreakRef.current = 0;
@@ -1084,11 +1068,8 @@ export default function LiveTrackingScreen() {
               </Text>
             </View>
           </View>
-          <Pressable
-            onPress={handlePingWatch}
-            style={({ pressed }) => [styles.watchPill, { opacity: pressed ? 0.7 : 1 }]}
-            accessibilityLabel="Tap to ping watch"
-          >
+          {/* Watch status only: no ping once the session is running */}
+          <View style={styles.watchPill}>
             <Animated.View
               style={[
                 styles.pulseDot,
@@ -1122,9 +1103,7 @@ export default function LiveTrackingScreen() {
                 fontSize: 11,
               }}
             >
-              {pinging
-                ? 'Pinging watch…'
-                : pingFeedback
+              {pingFeedback
                   ? pingFeedback
                   : !state.isWatchOnWrist
                     ? 'Watch off wrist · counts held'
@@ -1134,7 +1113,7 @@ export default function LiveTrackingScreen() {
                         ? `Active · ${state.watchName}`
                         : `Still · ${state.watchName}`}
             </Text>
-          </Pressable>
+          </View>
         </View>
 
         {/* Keeps the title centred (Finish Session is in the bottom bar) */}

@@ -269,11 +269,14 @@ export function startCoachLiveAlerts(): () => void {
     teamOf.set(String(data.id), data.team_id != null ? Number(data.team_id) : null);
   };
 
-  // " · Team name" when the coach runs more than one team (same as the pushes)
+  // " · Team name" when the coach runs more than one team (same as the pushes). The team list
+  // is read once: fetching it on every alert held each in-app alert back by a request
+  let teamsOnce: ReturnType<typeof listMyTeams> | null = null;
   const teamSuffix = async (sessionId: unknown): Promise<string> => {
     const teamId = teamOf.get(String(sessionId));
     if (teamId == null) return '';
-    const teams = await listMyTeams().catch(() => []);
+    teamsOnce ??= listMyTeams().catch(() => []);
+    const teams = await teamsOnce;
     if (teams.length < 2) return '';
     const team = teams.find((t) => t.id === teamId);
     return team ? ` · ${team.name}` : '';

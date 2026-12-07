@@ -886,8 +886,10 @@ export function WatchTrackingCard({
   const router = useRouter();
   const now = useNow(1000);
   const linkStatus = useWatchLinkStatus();
-  // A session already running can always be reopened
-  const gate = trackingService.getState().isActive
+  // A session already running can always be reopened, straight to its live screen: no
+  // readiness check (ping / connect) again once it has started
+  const running = trackingService.getState().isActive;
+  const gate = running
     ? { canStart: true, reason: 'ok' as const, startsAt: null }
     : getSessionStartGate(schedule, now);
 
@@ -932,7 +934,7 @@ export function WatchTrackingCard({
             {statusText}
           </Text>
         </View>
-        {linked ? (
+        {linked && !running ? (
           <IconButton
             icon="information-outline"
             size={20}
@@ -948,10 +950,10 @@ export function WatchTrackingCard({
           mode="contained"
           icon="play"
           onPress={
-            onLiveTrackingPress ||
-            (() =>
-              // A running session reopens; a new one goes through Start (face check first)
-              trackingService.getState().isActive ? router.push('/athlete/live-tracking' as any) : onVerifyPress())
+            // A running session reopens; a new one goes through Start (face check first)
+            running
+              ? () => router.push('/athlete/live-tracking' as any)
+              : onLiveTrackingPress || onVerifyPress
           }
           disabled={!gate.canStart}
           contentStyle={{ height: 44 }}
@@ -960,6 +962,8 @@ export function WatchTrackingCard({
             ? `Starts at ${fmtClock(gate.startsAt)}`
             : gate.reason === 'ended'
             ? 'Session ended'
+            : running
+            ? 'Back to session'
             : 'Start training'}
         </Button>
       ) : (

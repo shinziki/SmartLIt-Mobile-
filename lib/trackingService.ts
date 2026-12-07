@@ -769,6 +769,8 @@ class TrackingService {
     if (!this.state.isActive || this.state.endReason) return;
     this.state.endReason = reason;
     this.schedulePersist();
+    // Lets progressSync tell the coach at once (status "completed")
+    this.notify();
   }
 
   /** Result of a wearer check (verified at start, waiting, or unverified for the coach). */

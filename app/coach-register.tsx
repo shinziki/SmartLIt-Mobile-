@@ -43,6 +43,15 @@ const GENDER_OPTIONS = [
     { label: 'Prefer not to say', icon: 'account-question-outline' },
 ];
 
+// Shown on the form only (not saved to the account); it picks the email hint, and a
+// school with a `domain` requires an email at that domain
+const INSTITUTION_OPTIONS: { label: string; icon: string; emailHint: string; domain?: string }[] = [
+    { label: 'Eastern Visayas State University (EVSU)', icon: 'school-outline', emailHint: 'e.g. coach@evsu.edu.ph', domain: 'evsu.edu.ph' },
+    { label: 'Western Leyte College (WLC)', icon: 'school-outline', emailHint: 'e.g. coach@wlc.edu.ph', domain: 'wlc.edu.ph' },
+    { label: 'AMA Computer Learning Center (ACLC)', icon: 'school-outline', emailHint: 'e.g. your school or personal email' },
+    { label: 'Other', icon: 'domain', emailHint: 'e.g. coach@gmail.com' },
+];
+
 export default function AthleteRegisterScreen() {
     const theme = useTheme();
     const router = useRouter();
@@ -53,6 +62,8 @@ export default function AthleteRegisterScreen() {
     const [genderMenuVisible, setGenderMenuVisible] = useState(false);
     const [birthDate, setBirthDate] = useState<Date | null>(null);
     const [showDatePicker, setShowDatePicker] = useState(false);
+    const [institution, setInstitution] = useState('');
+    const [institutionMenuVisible, setInstitutionMenuVisible] = useState(false);
     const [email, setEmail] = useState('');
     const [username, setUsername] = useState('');
     const [password, setPassword] = useState('');
@@ -76,10 +87,21 @@ export default function AthleteRegisterScreen() {
             return;
         }
         const cleanEmail = email.trim().toLowerCase();
-        const emailRegex = /^[^\s@]+@evsu\.edu\.ph$/;
+        const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+        if (!institution) {
+            setError('Please select your school or institution.');
+            setSnackbarVisible(true);
+            return;
+        }
         if (!cleanEmail || !emailRegex.test(cleanEmail)) {
-            setError('Please use your valid school email (@evsu.edu.ph).');
+            setError('Please enter a valid email address.');
+            setSnackbarVisible(true);
+            return;
+        }
+        const schoolDomain = INSTITUTION_OPTIONS.find((o) => o.label === institution)?.domain;
+        if (schoolDomain && !cleanEmail.endsWith(`@${schoolDomain}`)) {
+            setError(`Please use your school email (@${schoolDomain}).`);
             setSnackbarVisible(true);
             return;
         }
@@ -419,10 +441,56 @@ export default function AthleteRegisterScreen() {
                             ))}
                         </Menu>
 
+                        {/* School / Institution Dropdown */}
+                        <Menu
+                            visible={institutionMenuVisible}
+                            onDismiss={() => setInstitutionMenuVisible(false)}
+                            anchor={
+                                <Pressable onPress={() => setInstitutionMenuVisible(true)}>
+                                    <TextInput
+                                        mode="outlined"
+                                        label="School / Institution"
+                                        value={institution}
+                                        editable={false}
+                                        pointerEvents="none"
+                                        left={<TextInput.Icon icon="school-outline" />}
+                                        right={
+                                            <TextInput.Icon
+                                                icon={institutionMenuVisible ? 'chevron-up' : 'chevron-down'}
+                                            />
+                                        }
+                                        style={styles.input}
+                                        outlineStyle={styles.inputOutline}
+                                    />
+                                </Pressable>
+                            }
+                            contentStyle={[
+                                styles.menuContent,
+                                { backgroundColor: theme.colors.elevation.level3 },
+                            ]}
+                        >
+                            {INSTITUTION_OPTIONS.map((item) => (
+                                <Menu.Item
+                                    key={item.label}
+                                    onPress={() => {
+                                        setInstitution(item.label);
+                                        setInstitutionMenuVisible(false);
+                                    }}
+                                    title={item.label}
+                                    leadingIcon={item.icon}
+                                    trailingIcon={institution === item.label ? 'check' : undefined}
+                                />
+                            ))}
+                        </Menu>
+
                         {/* Email Input */}
                         <TextInput
                             mode="outlined"
-                            label="School Email"
+                            label="Email"
+                            placeholder={
+                                INSTITUTION_OPTIONS.find((o) => o.label === institution)?.emailHint ??
+                                'e.g. coach@gmail.com'
+                            }
                             value={email}
                             onChangeText={setEmail}
                             keyboardType="email-address"
