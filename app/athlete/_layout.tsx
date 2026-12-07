@@ -12,6 +12,8 @@ import { lookupActiveDeviceLink, unlinkWatchDeviceOfflineSafe } from '@/lib/devi
 import { whenConsented } from '@/lib/privacyConsent';
 import { keepPushRegistered, listenForNotificationTaps } from '@/lib/pushNotifications';
 import { supabase } from '@/lib/supabase';
+import { checkMyAccountArchived } from '@/lib/athleteArchive';
+import { signOutArchivedAthlete } from '@/lib/archivedSignOut';
 import { trackingService } from '@/lib/trackingService';
 import { getPendingSyncCount, subscribeSyncStatus } from '@/lib/sessionService';
 import { updateSyncPendingReminder } from '@/lib/trainingAlerts';
@@ -61,6 +63,24 @@ export default function AthleteLayout() {
       cancelled = true;
       sub.remove();
       stopWatchLink();
+    };
+  }, []);
+
+  // The coach archived this account (graduated / done): sign out and say why. Checked on
+  // open and whenever the app comes back to the screen; offline, nothing happens.
+  useEffect(() => {
+    let cancelled = false;
+    const check = () =>
+      checkMyAccountArchived()
+        .then((archived) => {
+          if (archived && !cancelled) signOutArchivedAthlete();
+        })
+        .catch(() => undefined);
+    check();
+    const sub = AppState.addEventListener('change', (state) => state === 'active' && check());
+    return () => {
+      cancelled = true;
+      sub.remove();
     };
   }, []);
 

@@ -9,6 +9,8 @@ import { clearCoachLogin, getSavedCoachEmail } from '@/lib/coachSession';
 import { coachEntryRoute } from '@/lib/privacyConsent';
 import { findAccountByEmail } from '@/lib/accountLookup';
 import { getSignedInRole, hasStoredAuthSession, saveSignedInRole } from '@/lib/authRole';
+import { checkMyAccountArchived } from '@/lib/athleteArchive';
+import { signOutArchivedAthlete } from '@/lib/archivedSignOut';
 
 export default function WelcomeScreen() {
   const theme = useTheme();
@@ -57,6 +59,12 @@ export default function WelcomeScreen() {
           if (athlete.error) {
             // Couldn't check (no internet): don't guess "coach"
             go(offlineRole);
+            return;
+          }
+
+          // An athlete account the coach archived can't be used any more
+          if (await checkMyAccountArchived()) {
+            if (!cancelled) await signOutArchivedAthlete();
             return;
           }
 

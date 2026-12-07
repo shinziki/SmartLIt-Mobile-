@@ -1,18 +1,48 @@
 import { supabase } from './supabase';
 
 /**
- * Archived athletes (supabase_athlete_archive.sql): withdrawn from the team or done for
- * the season. They stay on the coach's team with all their history, but are left off the
- * active roster, team stats and analytics, can't check in to new sessions and get no
- * session notifications. The coach can restore them.
+ * Archived athlete accounts (supabase_athlete_archive.sql): like a school account after
+ * graduation, the coach archives the account of an athlete who is done (graduated, season
+ * finished or withdrew). The athlete can no longer sign in or use the account: sign-in is
+ * turned off in Supabase Auth, open sign-ins see no data, and the app signs them out.
+ * The coach keeps their history on the team (off the active roster, team stats and
+ * analytics) and can restore the account.
  */
 
-export type ArchiveReason = 'season_finished' | 'withdrawn';
+export type ArchiveReason = 'graduated' | 'season_finished' | 'withdrawn';
 
 export const ARCHIVE_REASONS: { value: ArchiveReason; label: string }[] = [
+  { value: 'graduated', label: 'Graduated' },
   { value: 'season_finished', label: 'Season finished' },
   { value: 'withdrawn', label: 'Withdrew from the team' },
 ];
+
+/** What an archived athlete is told when the app signs them out or refuses the sign-in. */
+export const ARCHIVED_ACCOUNT_MESSAGE =
+  'Your coach has archived this account, so it can no longer be used. If you are back on the team, ask your coach to restore it.';
+
+/** Supabase Auth refuses a sign-in of an account whose sign-in was turned off (archived). */
+export function isArchivedSignInError(error: { code?: string; message?: string } | null | undefined): boolean {
+  if (!error) return false;
+  return error.code === 'user_banned' || /user is banned|banned/i.test(error.message ?? '');
+}
+
+/**
+ * Is the signed-in athlete's own account archived? Null when active, signed out, offline
+ * or before the database update: only a clear "archived" answer counts.
+ */
+export async function checkMyAccountArchived(): Promise<ArchiveStatus | null> {
+  try {
+    const { data: sessionData } = await supabase.auth.getSession();
+    if (!sessionData.session) return null;
+    const { data, error } = await supabase.rpc('sa_my_account_archived');
+    if (!error && data?.archived_at) return { archivedAt: data.archived_at, reason: data.archive_reason ?? null };
+    // The open sign-in was ended by the archive and Supabase now refuses it
+    const { error: userError } = await supabase.auth.getUser();
+    if (isArchivedSignInError(userError)) return { archivedAt: new Date().toISOString(), reason: null };
+  } catch {}
+  return null;
+}
 
 export interface ArchiveStatus {
   archivedAt: string;

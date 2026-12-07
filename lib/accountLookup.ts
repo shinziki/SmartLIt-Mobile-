@@ -1,5 +1,6 @@
 import { emailHash, hashPassword, isMaskedEmail, verifyPassword } from './privacy';
 import { finishRegistration, isEmailNotConfirmed, roleOfUser, wasSentSignupCode } from './signupVerification';
+import { ARCHIVED_ACCOUNT_MESSAGE, checkMyAccountArchived, isArchivedSignInError } from './athleteArchive';
 import { supabase } from './supabase';
 
 type AccountTable = 'tbl_athletes' | 'tbl_coaches';
@@ -87,6 +88,8 @@ export async function signInWithAccountPassword(
   if (!first.error) return null;
   // Not verified yet: the emailed code decides, not the table password
   if (isEmailNotConfirmed(first.error)) return first.error;
+  // Archived by the coach: sign-in is off on purpose, don't try to repair it
+  if (isArchivedSignInError(first.error)) return first.error;
 
   const { data: synced, error: syncError } = await supabase.rpc('sa_sync_auth_login', {
     p_role: role,
@@ -238,6 +241,7 @@ export async function signInAccount(
     if (isEmailNotConfirmed(signInError)) {
       return { ok: false, message: VERIFY_EMAIL_MESSAGE, verifyEmail: email };
     }
+    if (isArchivedSignInError(signInError)) return { ok: false, message: ARCHIVED_ACCOUNT_MESSAGE };
     if (/invalid login credentials/i.test(signInError.message)) {
       return { ok: false, message: 'Invalid username or password.' };
     }
@@ -247,11 +251,15 @@ export async function signInAccount(
 
   // 4. The account's own row (readable now that the user is signed in)
   const { data: row, error: rowError } = await findAccountByEmail(table, email, '*');
-  if (!row) {
+  // An archived athlete's account can't be used (its own row is hidden from it too)
+  const archived =
+    role === 'athlete' && (row ? !!row.archived_at : !rowError && !!(await checkMyAccountArchived()));
+  if (!row || archived) {
     if (rowError) console.warn('[accountLookup] Could not load the account:', rowError.message);
     try {
       await supabase.auth.signOut({ scope: 'local' });
     } catch {}
+    if (archived) return { ok: false, message: ARCHIVED_ACCOUNT_MESSAGE };
     return { ok: false, message: rowError ? offline : noAccount };
   }
 

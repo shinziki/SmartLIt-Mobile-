@@ -71,6 +71,7 @@ export type PresenceKey =
   | 'paused'
   | 'checked_in'
   | 'watch_off'
+  | 'watch_fit'
   | 'watch_away'
   | 'outside'
   | 'left_venue'
@@ -98,6 +99,7 @@ const STYLE: Record<PresenceKey, Omit<Presence, 'detail' | 'presentNow' | 'key'>
   paused: { label: 'Resting / paused', icon: 'pause-circle-outline', fg: '#1D4ED8', bg: '#DBEAFE', issue: false },
   checked_in: { label: 'Checked in · not started', icon: 'account-check-outline', fg: '#334155', bg: '#E2E8F0', issue: false },
   watch_off: { label: 'Watch off wrist', icon: 'watch-variant', fg: '#B91C1C', bg: '#FEE2E2', issue: true },
+  watch_fit: { label: 'Check watch fit', icon: 'watch-variant', fg: '#92400E', bg: '#FEF3C7', issue: true },
   watch_away: { label: 'Watch out of range', icon: 'bluetooth-off', fg: '#92400E', bg: '#FEF3C7', issue: true },
   outside: { label: 'Outside venue', icon: 'map-marker-off-outline', fg: '#B91C1C', bg: '#FEE2E2', issue: true },
   left_venue: { label: 'Left venue · stopped', icon: 'stop-circle-outline', fg: '#7F1D1D', bg: '#FECACA', issue: true },
@@ -137,7 +139,11 @@ export function athletePresence(
   if (p.boundaryStatus === 'outside') {
     return make('outside', p.boundaryMeters != null ? `${p.boundaryMeters} m from center` : null);
   }
-  if (p.live?.onWrist === false) return make('watch_off', 'not counting');
+  if (p.live?.onWrist === false) {
+    // Locked (taken off: the phone asks for a face check) vs. a loose strap losing skin
+    // contact for a moment during jumps, which only holds the count until it reads "on" again
+    return p.verifyStatus === 'checking' ? make('watch_off', 'not counting') : make('watch_fit', 'loose contact');
+  }
   if (p.live?.watchConnected === false) return make('watch_away', 'watch recording on its own');
 
   const hr = p.live?.heartRate ? `♥ ${p.live.heartRate}` : null;

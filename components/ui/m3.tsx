@@ -377,6 +377,7 @@ export function ListRow({
   right,
   icon,
   onPress,
+  onLongPress,
   chevron,
 }: {
   title: string;
@@ -385,6 +386,7 @@ export function ListRow({
   right?: React.ReactNode;
   icon?: string;
   onPress?: () => void;
+  onLongPress?: () => void;
   /** Defaults to true when the row is pressable */
   chevron?: boolean;
 }) {
@@ -409,7 +411,7 @@ export function ListRow({
     </View>
   );
   return onPress ? (
-    <TouchableRipple onPress={onPress} accessibilityRole="button">
+    <TouchableRipple onPress={onPress} onLongPress={onLongPress} accessibilityRole="button">
       {body}
     </TouchableRipple>
   ) : (

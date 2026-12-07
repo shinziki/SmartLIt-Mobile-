@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { RefreshControl, StyleSheet, View } from 'react-native';
+import { Alert, RefreshControl, StyleSheet, View } from 'react-native';
 import Animated, { useAnimatedRef, useScrollOffset } from 'react-native-reanimated';
-import { ActivityIndicator, Searchbar, useTheme } from 'react-native-paper';
+import { ActivityIndicator, IconButton, Menu, Searchbar, useTheme } from 'react-native-paper';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useFocusEffect, useIsFocused } from '@react-navigation/native';
 import { useRouter } from 'expo-router';
@@ -15,7 +15,8 @@ import { signOutOnThisPhone } from '@/lib/authRole';
 import { clearCoachLogin } from '@/lib/coachSession';
 import TeamSwitcher from '@/components/coach/TeamSwitcher';
 import { openAthleteDetail } from '@/lib/athleteDetailModal';
-import { useActiveTeamChange, useLatestRequest } from '@/lib/coachTeams';
+import { removeAthleteFromTeam, useActiveTeamChange, useLatestRequest } from '@/lib/coachTeams';
+import ArchiveAthleteDialog, { confirmRestoreAthlete } from '@/components/coach/ArchiveAthleteDialog';
 import { archiveStatusText, subscribeRosterChange } from '@/lib/athleteArchive';
 import { subscribeCoachLive } from '@/lib/coachLive';
 import { getLiveProgressByAthlete, SessionProgress } from '@/lib/sessionService';
@@ -38,6 +39,9 @@ export default function CoachAthletesScreen() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Quick actions on a row (⋮ or long-press): archive / restore the account, remove from team
+  const [menuFor, setMenuFor] = useState<number | null>(null);
+  const [archiveTarget, setArchiveTarget] = useState<{ id: number; name: string } | null>(null);
   // Athletes training right now (sessions still running)
   const [live, setLive] = useState<Map<number, SessionProgress>>(new Map());
   const isFocused = useIsFocused();
@@ -147,6 +151,72 @@ export default function CoachAthletesScreen() {
   }, [athletes, archived, query, filter, live]);
   const attentionCount = athletes.filter(needsAttention).length;
 
+  // Off the team entirely (they can join another team with its code); same as in the details
+  const confirmRemove = (a: AthleteSummary) =>
+    Alert.alert(
+      'Remove from team?',
+      `${a.fullName} will no longer appear in your lists, and you won't see their training. They can join a team again with a team code.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Remove',
+          style: 'destructive',
+          onPress: async () => {
+            try {
+              await removeAthleteFromTeam(a.id);
+              load();
+            } catch (err: any) {
+              Alert.alert('Could not remove the athlete', err?.message ?? 'Please try again.');
+            }
+          },
+        },
+      ]
+    );
+
+  const rowMenu = (item: AthleteSummary) => (
+    <Menu
+      visible={menuFor === item.id}
+      onDismiss={() => setMenuFor(null)}
+      anchor={
+        <IconButton
+          icon="dots-vertical"
+          size={20}
+          onPress={() => setMenuFor(item.id)}
+          accessibilityLabel={`Actions for ${item.fullName}`}
+          style={styles.menuButton}
+        />
+      }
+    >
+      {item.archive ? (
+        <Menu.Item
+          leadingIcon="archive-arrow-up-outline"
+          title="Restore account"
+          onPress={() => {
+            setMenuFor(null);
+            confirmRestoreAthlete({ id: item.id, name: item.fullName });
+          }}
+        />
+      ) : (
+        <Menu.Item
+          leadingIcon="archive-outline"
+          title="Archive account"
+          onPress={() => {
+            setMenuFor(null);
+            setArchiveTarget({ id: item.id, name: item.fullName });
+          }}
+        />
+      )}
+      <Menu.Item
+        leadingIcon="account-remove-outline"
+        title="Remove from team"
+        onPress={() => {
+          setMenuFor(null);
+          confirmRemove(item);
+        }}
+      />
+    </Menu>
+  );
+
   const renderItem = ({ item, index }: { item: AthleteSummary; index: number }) => {
     const progress = live.get(item.id);
     const details = item.archive ? [archiveStatusText(item.archive)] : [
@@ -168,17 +238,21 @@ export default function CoachAthletesScreen() {
             )
           }
           right={
-            item.archive ? (
-              <StatusChip icon="archive-outline" label="Archived" />
-            ) : (
-            <View style={{ alignItems: 'flex-end', gap: 4 }}>
-              <ReadinessPill status={item.readiness} />
-              {progress && (
-                <LiveStatusPill progress={progress} />
+            <View style={styles.rowRight}>
+              {item.archive ? (
+                <StatusChip icon="archive-outline" label="Archived" />
+              ) : (
+                <View style={{ alignItems: 'flex-end', gap: 4 }}>
+                  <ReadinessPill status={item.readiness} />
+                  {progress && (
+                    <LiveStatusPill progress={progress} />
+                  )}
+                </View>
               )}
+              {rowMenu(item)}
             </View>
-            )
           }
+          onLongPress={() => setMenuFor(item.id)}
           onPress={() =>
             openAthleteDetail({ id: item.id, name: item.fullName, jersey: item.jerseyNumber, photo: photos.get(item.id) })
           }
@@ -294,6 +368,7 @@ export default function CoachAthletesScreen() {
           </RevealScope>
         )}
       </View>
+      <ArchiveAthleteDialog athlete={archiveTarget} onDismiss={() => setArchiveTarget(null)} />
     </SafeAreaView>
   );
 }
@@ -308,5 +383,8 @@ const styles = StyleSheet.create({
   rowCard: {},
   // Same size as Initials
   avatar: { width: 40, height: 40, borderRadius: 20 },
+  rowRight: { flexDirection: 'row', alignItems: 'center' },
+  // Pulled in so the row keeps its right padding
+  menuButton: { margin: 0, marginRight: -8 },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingTop: 60 },
 });
