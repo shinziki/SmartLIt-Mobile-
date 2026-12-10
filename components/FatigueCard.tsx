@@ -40,25 +40,32 @@ export default function FatigueCard({
         {onPress ? <Icon source="chevron-right" size={20} color={theme.colors.onSurfaceVariant} /> : null}
       </View>
 
-      {detailed && fatigue.factors.length > 0 && (
+      {detailed && fatigue.components.length > 0 && (
         <View style={{ gap: 10, marginTop: 16 }}>
-          {fatigue.factors.map((f) => (
+          {/* All five indicators; ones without data say so instead of being hidden */}
+          {fatigue.components.map((f) => (
             <View key={f.key} style={{ gap: 4 }}>
               <View style={styles.factorHead}>
-                <Text variant="labelLarge" style={{ color: theme.colors.onSurface }}>
+                <Text
+                  variant="labelLarge"
+                  style={{ color: f.points == null ? theme.colors.onSurfaceVariant : theme.colors.onSurface }}
+                >
                   {f.label}
+                  {f.points == null ? ' · No data' : ''}
                 </Text>
                 <Text variant="labelMedium" style={{ color: theme.colors.onSurfaceVariant, flexShrink: 1, textAlign: 'right' }}>
                   {f.detail}
                 </Text>
               </View>
-              <View style={[styles.track, { backgroundColor: theme.colors.surfaceVariant }]}>
-                <GrowBar
-                  axis="x"
-                  length={Math.max(3, (f.points / f.max) * 100)}
-                  style={{ height: '100%', borderRadius: 4, backgroundColor: toneOf(f.points / f.max) }}
-                />
-              </View>
+              {f.points != null ? (
+                <View style={[styles.track, { backgroundColor: theme.colors.surfaceVariant }]}>
+                  <GrowBar
+                    axis="x"
+                    length={Math.max(3, (f.points / f.max) * 100)}
+                    style={{ height: '100%', borderRadius: 4, backgroundColor: toneOf(f.points / f.max) }}
+                  />
+                </View>
+              ) : null}
             </View>
           ))}
           <Text variant="bodySmall" style={{ color: theme.colors.outline }}>

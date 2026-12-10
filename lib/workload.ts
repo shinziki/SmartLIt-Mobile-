@@ -8,6 +8,12 @@
  *
  * Lᵢ is the daily Session Load (sum of that day's sessions), 0 on rest days.
  *
+ * A "day" is a calendar day in Asia/Manila (UTC+8, no daylight saving), whatever time zone
+ * the phone or browser is set to, so the app and the web portal always agree. The acute
+ * window is today plus the 6 days before it; the chronic window is today plus the 27 before.
+ * Acute and chronic load are daily averages (AU/day). Web/src/coach/fatigue.js uses the
+ * same windows.
+ *
  * ACWR needs a full chronic window: it is only reported once 28 calendar days have
  * passed since the athlete's first recorded session (rest days included). Before that
  * the 28-day window is mostly days before the athlete started, which deflates the chronic
@@ -103,13 +109,13 @@ export interface LoadEntry {
 }
 
 export interface WorkloadResult {
-  /** Σ Lᵢ over the last 7 days */
+  /** Σ Lᵢ over the last 7 calendar days (Asia/Manila) */
   acuteTotal: number;
-  /** Σ Lᵢ over the last 28 days */
+  /** Σ Lᵢ over the last 28 calendar days (Asia/Manila) */
   chronicTotal: number;
-  /** (1/7) × Σ Lᵢ */
+  /** (1/7) × Σ Lᵢ — AU/day */
   acuteLoad: number;
-  /** (1/28) × Σ Lᵢ */
+  /** (1/28) × Σ Lᵢ — AU/day */
   chronicLoad: number;
   /** Acute ÷ Chronic; null until the 28-day baseline is complete or when chronic load is 0 */
   acwr: number | null;
@@ -119,10 +125,24 @@ export interface WorkloadResult {
   baselineComplete: boolean;
 }
 
-function startOfDay(t: number): number {
-  const d = new Date(t);
-  d.setHours(0, 0, 0, 0);
-  return d.getTime();
+/** The time zone that defines a calendar day for training load (the team is in the Philippines). */
+export const APP_TIME_ZONE = 'Asia/Manila';
+/** Asia/Manila is UTC+8 all year (no daylight saving), so a fixed offset is exact. */
+const MANILA_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+/** Whole days since 1970-01-01 in Asia/Manila; consecutive calendar days differ by 1. */
+export function manilaDayNumber(t: number): number {
+  return Math.floor((t + MANILA_OFFSET_MS) / DAY_MS);
+}
+
+/** Calendar date in Asia/Manila as YYYY-MM-DD. */
+export function manilaDayKey(t: number): string {
+  return new Date(manilaDayNumber(t) * DAY_MS).toISOString().slice(0, 10);
+}
+
+/** Calendar days between `t` and `now` in Asia/Manila (0 = same day, 1 = yesterday). */
+export function manilaDaysAgo(t: number, now: number = Date.now()): number {
+  return manilaDayNumber(now) - manilaDayNumber(t);
 }
 
 /** Daily Session Loads for the last `days` days; index 0 = today, missing days = 0. */
@@ -132,11 +152,10 @@ export function buildDailyLoads(
   now: number = Date.now()
 ): number[] {
   const daily = new Array<number>(days).fill(0);
-  const today = startOfDay(now);
   for (const e of entries) {
     const t = new Date(e.completedAt).getTime();
     if (isNaN(t)) continue;
-    const ago = Math.round((today - startOfDay(t)) / DAY_MS);
+    const ago = manilaDaysAgo(t, now);
     if (ago >= 0 && ago < days) daily[ago] += e.load || 0;
   }
   return daily;
@@ -150,7 +169,7 @@ export function historyDays(firstSessionAt: string | number | null | undefined, 
   if (firstSessionAt == null) return 0;
   const first = new Date(firstSessionAt).getTime();
   if (isNaN(first) || first > now) return 0;
-  return Math.round((startOfDay(now) - startOfDay(first)) / DAY_MS) + 1;
+  return manilaDaysAgo(first, now) + 1;
 }
 
 /** Earliest completedAt among the entries (ISO string), or null. */

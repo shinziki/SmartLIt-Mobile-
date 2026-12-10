@@ -12,10 +12,18 @@
  *
  * An indicator without data is left out and the score is scaled to the indicators that
  * have data, so an athlete with no heart rate isn't scored lower than one with it.
- * Same formulas as Web/src/coach/fatigue.js.
+ * `components` still lists all five, with points null and the reason for ones without data.
+ *
+ * Movement intensity, accelerations and heart-rate trend compare the 3 most recent
+ * *comparable* sessions with the comparable sessions before them in the last 28 days.
+ * Comparable = at least 5 minutes long and recorded some distance or jumps, so short test
+ * runs and drills that don't track movement can't read as "output dropped 100%".
+ *
+ * Days are calendar days in Asia/Manila (lib/workload.ts).
+ * Same formulas as Web/src/coach/fatigue.js — keep the two in step.
  */
 
-import { computeWorkload } from './workload';
+import { computeWorkload, manilaDayNumber, manilaDaysAgo } from './workload';
 
 export interface FatigueSession {
   completedAt: string;
@@ -33,8 +41,10 @@ export interface FatigueSession {
 
 export type FatigueLevel = 'low' | 'moderate' | 'high' | 'nodata';
 
+export type FatigueKey = 'load' | 'intensity' | 'acceleration' | 'heartRate' | 'recovery';
+
 export interface FatigueFactor {
-  key: 'load' | 'intensity' | 'acceleration' | 'heartRate' | 'recovery';
+  key: FatigueKey;
   label: string;
   points: number;
   max: number;
@@ -42,20 +52,48 @@ export interface FatigueFactor {
   detail: string;
 }
 
+/** One of the five indicators; points is null when it had no data (left out of the score). */
+export interface FatigueComponent {
+  key: FatigueKey;
+  label: string;
+  points: number | null;
+  max: number;
+  detail: string;
+}
+
+/** The five indicators, in display order. */
+export const FATIGUE_COMPONENTS: { key: FatigueKey; label: string; max: number }[] = [
+  { key: 'load', label: 'Training load', max: 30 },
+  { key: 'intensity', label: 'Movement intensity', max: 20 },
+  { key: 'acceleration', label: 'Accelerations', max: 20 },
+  { key: 'heartRate', label: 'Heart-rate trend', max: 15 },
+  { key: 'recovery', label: 'Recovery time', max: 15 },
+];
+
 export interface FatigueResult {
   /** 0–100, null when there is not enough data */
   score: number | null;
   level: FatigueLevel;
   label: string;
   color: string;
+  /** Indicators with data (the ones the score is made of) */
   factors: FatigueFactor[];
+  /** All five indicators in display order, including those without data */
+  components: FatigueComponent[];
   /** Short coaching suggestion */
   recommendation: string;
 }
 
-const DAY = 24 * 60 * 60 * 1000;
 const RECENT = 3;
 const BASELINE_DAYS = 28;
+const RECOVERY_DAYS = 7;
+/** Sessions shorter than this aren't compared for intensity, accelerations or heart rate. */
+export const MIN_COMPARE_SECONDS = 5 * 60;
+
+/** Long enough and recorded some movement, so it can be compared with the athlete's usual. */
+export function isComparableSession(s: Pick<FatigueSession, 'totalSeconds' | 'meters' | 'jumps'>): boolean {
+  return (s.totalSeconds || 0) >= MIN_COMPARE_SECONDS && ((s.meters || 0) > 0 || (s.jumps || 0) > 0);
+}
 
 const mean = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
 
@@ -98,11 +136,13 @@ export function computeFatigue(sessions: FatigueSession[], now: number = Date.no
       level: 'nodata',
       ...FATIGUE_LEVELS.nodata,
       factors: [],
+      components: componentsOf([], {}),
       recommendation: 'Record a session to get a fatigue estimate.',
     };
   }
 
   const factors: FatigueFactor[] = [];
+  const missing: Partial<Record<FatigueKey, string>> = {};
 
   // 1. Training load accumulation (ACWR)
   const wl = computeWorkload(sorted.map((s) => ({ completedAt: s.completedAt, load: s.load || 0 })), now);
@@ -116,15 +156,24 @@ export function computeFatigue(sessions: FatigueSession[], now: number = Date.no
       max: 30,
       detail: `ACWR ${a.toFixed(2)}${a > 1.5 ? ' (well above usual)' : a > 1.3 ? ' (above usual)' : ''}`,
     });
+  } else {
+    missing.load = `Needs 28 days of history (day ${wl.baselineDays}/28)`;
   }
 
-  // Recent sessions vs the athlete's usual (the sessions before them, last 28 days)
-  const recent = sorted.slice(0, RECENT);
-  const baseline = sorted
+  // Recent comparable sessions vs the athlete's usual (the comparable sessions before
+  // them, last 28 calendar days)
+  const comparable = sorted.filter(isComparableSession);
+  const recent = comparable.slice(0, RECENT);
+  const baseline = comparable
     .slice(RECENT)
-    .filter((s) => now - new Date(s.completedAt).getTime() <= BASELINE_DAYS * DAY);
+    .filter((s) => manilaDaysAgo(new Date(s.completedAt).getTime(), now) < BASELINE_DAYS);
 
-  if (baseline.length >= 2) {
+  if (baseline.length < 2) {
+    const why = `Needs ${RECENT + 2} sessions of 5+ min with movement in 28 days (has ${recent.length + baseline.length})`;
+    missing.intensity = why;
+    missing.acceleration = why;
+    missing.heartRate = why;
+  } else {
     // 2. Reduced movement intensity: metres per minute + jumps per minute (×10, a jump ≈ 10 m of effort)
     const intensity = (s: FatigueSession) =>
       s.totalSeconds >= 60 ? (s.meters + (s.jumps || 0) * 10) / (s.totalSeconds / 60) : null;
@@ -138,6 +187,8 @@ export function computeFatigue(sessions: FatigueSession[], now: number = Date.no
         max: 20,
         detail: drop >= 8 ? `Down ${Math.round(drop)}% vs usual` : 'In the usual range',
       });
+    } else {
+      missing.intensity = 'No movement data';
     }
 
     // 3. Declining acceleration: accelerations + sprints per minute
@@ -155,6 +206,8 @@ export function computeFatigue(sessions: FatigueSession[], now: number = Date.no
         max: 20,
         detail: drop >= 10 ? `Down ${Math.round(drop)}% vs usual` : 'In the usual range',
       });
+    } else {
+      missing.acceleration = 'No acceleration or sprint data';
     }
 
     // 4. Heart-rate trend: slower recovery after drills, or higher average HR
@@ -178,15 +231,20 @@ export function computeFatigue(sessions: FatigueSession[], now: number = Date.no
         max: 15,
         detail: parts.length ? parts.join(', ') : 'In the usual range',
       });
+    } else {
+      missing.heartRate = 'No heart-rate data';
     }
   }
 
-  // 5. Recovery intervals: rest days in the last 7 days and time since the last session
-  const dayKey = (t: number) => new Date(t).toDateString();
+  // 5. Recovery intervals: rest days in the last 7 calendar days (today + 6 before, same
+  // window as acute load) and time since the last session. All sessions count here.
   const trainedDays = new Set(
-    sorted.filter((s) => now - new Date(s.completedAt).getTime() < 7 * DAY).map((s) => dayKey(new Date(s.completedAt).getTime()))
+    sorted
+      .map((s) => new Date(s.completedAt).getTime())
+      .filter((t) => manilaDaysAgo(t, now) < RECOVERY_DAYS)
+      .map(manilaDayNumber)
   );
-  const restDays = 7 - trainedDays.size;
+  const restDays = RECOVERY_DAYS - trainedDays.size;
   const hoursSinceLast = (now - new Date(sorted[0].completedAt).getTime()) / 3_600_000;
   if (trainedDays.size > 0) {
     let points = restDays === 0 ? 10 : restDays === 1 ? 6 : 0;
@@ -200,8 +258,11 @@ export function computeFatigue(sessions: FatigueSession[], now: number = Date.no
         hoursSinceLast < 24 ? `${Math.round(hoursSinceLast)} h ago` : `${Math.round(hoursSinceLast / 24)} d ago`
       }`,
     });
+  } else {
+    missing.recovery = 'No sessions in the last 7 days';
   }
 
+  const components = componentsOf(factors, missing);
   const maxPts = factors.reduce((s, f) => s + f.max, 0);
   if (maxPts < 30) {
     return {
@@ -209,6 +270,7 @@ export function computeFatigue(sessions: FatigueSession[], now: number = Date.no
       level: 'nodata',
       ...FATIGUE_LEVELS.nodata,
       factors,
+      components,
       recommendation: 'Keep recording sessions: the estimate needs a few weeks of data.',
     };
   }
@@ -219,8 +281,19 @@ export function computeFatigue(sessions: FatigueSession[], now: number = Date.no
     level,
     ...FATIGUE_LEVELS[level],
     factors,
+    components,
     recommendation: recommendationFor(level, factors),
   };
+}
+
+/** All five indicators in display order; ones without data get points null and a reason. */
+function componentsOf(factors: FatigueFactor[], missing: Partial<Record<FatigueKey, string>>): FatigueComponent[] {
+  return FATIGUE_COMPONENTS.map((c) => {
+    const f = factors.find((x) => x.key === c.key);
+    return f
+      ? { key: c.key, label: c.label, max: c.max, points: f.points, detail: f.detail }
+      : { key: c.key, label: c.label, max: c.max, points: null, detail: missing[c.key] ?? 'No data' };
+  });
 }
 
 /** Rule-based training recommendation from the fatigue result (coach decides). */

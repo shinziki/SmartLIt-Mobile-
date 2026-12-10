@@ -47,7 +47,7 @@ const GENDER_OPTIONS = [
 // school with a `domain` requires an email at that domain
 const INSTITUTION_OPTIONS: { label: string; icon: string; emailHint: string; domain?: string }[] = [
     { label: 'Eastern Visayas State University (EVSU)', icon: 'school-outline', emailHint: 'e.g. coach@evsu.edu.ph', domain: 'evsu.edu.ph' },
-    { label: 'Western Leyte College (WLC)', icon: 'school-outline', emailHint: 'e.g. coach@wlc.edu.ph', domain: 'wlc.edu.ph' },
+    { label: 'Western Leyte College (WLC)', icon: 'school-outline', emailHint: 'e.g. coach@wlcormoc.edu.ph', domain: 'wlcormoc.edu.ph' },
     { label: 'AMA Computer Learning Center (ACLC)', icon: 'school-outline', emailHint: 'e.g. your school or personal email' },
     { label: 'Other', icon: 'domain', emailHint: 'e.g. coach@gmail.com' },
 ];

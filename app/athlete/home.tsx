@@ -361,8 +361,8 @@ export default function AthleteHomeScreen() {
         {
           title: 'Your workload',
           rows: [
-            { label: 'Last 7 days', value: `${Math.round(wl.acuteTotal)} AU`, icon: 'calendar-week' },
-            { label: 'Weekly average (28 days)', value: `${Math.round(wl.chronicTotal / 4)} AU`, icon: 'calendar-month' },
+            { label: 'Acute load (7-day average)', value: `${wl.acuteLoad.toFixed(1)} AU/day`, icon: 'calendar-week' },
+            { label: 'Chronic load (28-day average)', value: `${wl.chronicLoad.toFixed(1)} AU/day`, icon: 'calendar-month' },
             { label: 'Workload ratio (ACWR)', value: wl.acwr !== null ? wl.acwr.toFixed(2) : '—', color: zone.color, icon: 'scale-balance' },
           ],
         },
@@ -715,7 +715,7 @@ export default function AthleteHomeScreen() {
               sections: [
                 {
                   title: 'Indicators',
-                  rows: fatigue.factors.map((f) => ({ label: f.label, sub: f.detail, value: `${f.points}/${f.max}` })),
+                  rows: fatigue.components.map((f) => ({ label: f.label, sub: f.detail, value: f.points != null ? `${f.points}/${f.max}` : 'No data' })),
                   empty: 'Not enough data yet.',
                   text: 'Combines training load (ACWR), changes in your movement intensity and accelerations, heart-rate trends and rest days, compared with your own usual level. Decision-support estimate — not a medical diagnosis.',
                 },

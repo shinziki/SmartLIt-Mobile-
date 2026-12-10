@@ -2,7 +2,7 @@ import { getAthleteRealNames, realNameOr } from './athleteNames';
 import { supabase } from './supabase';
 import { getActiveTeamId } from './coachTeams';
 import { ArchiveStatus, getArchivedAthletes } from './athleteArchive';
-import { computeWorkload } from './workload';
+import { computeWorkload, manilaDaysAgo } from './workload';
 import { FatigueResult, computeFatigue, hrRecoveryOf } from './fatigue';
 
 // ─── Types ────────────────────────────────────────────────────
@@ -22,9 +22,9 @@ export interface AthleteSummary {
   jerseyNumber: string | null;
   /** Player Load (AU) of the most recent completed session, or null */
   lastLoadAu: number | null;
-  /** Total AU in the last 7 days */
+  /** Acute load: average AU/day over the last 7 calendar days (Asia/Manila), 1 decimal */
   acuteLoad: number;
-  /** Average weekly AU over the last 28 days */
+  /** Chronic load: average AU/day over the last 28 calendar days (Asia/Manila), 1 decimal */
   chronicLoad: number;
   /** Acute:Chronic Workload Ratio, null when not computable */
   acwr: number | null;
@@ -209,13 +209,16 @@ export async function getTeamOverview(): Promise<TeamOverview> {
 
   const everyone: AthleteSummary[] = athleteRows.map((a: any) => {
     const rows = byAthlete.get(a.id) ?? [];
-    const acuteRows = rows.filter((r) => now - new Date(r.completed_at).getTime() <= 7 * DAY);
+    const acuteRows = rows.filter((r) => {
+      const t = new Date(r.completed_at).getTime();
+      return t <= now && manilaDaysAgo(t, now) < 7; // same calendar window as acute load
+    });
     const wl = computeWorkload(
       rows.map((r) => ({ completedAt: r.completed_at, load: r.player_load_au || 0 })),
       now
     );
-    const acute = wl.acuteTotal; // total AU in the last 7 days
-    const chronic = wl.chronicTotal / 4; // average weekly AU over 28 days
+    const acute = wl.acuteLoad; // AU/day, last 7 calendar days
+    const chronic = wl.chronicLoad; // AU/day, last 28 calendar days
     const acwr = wl.acwr; // (7-day daily avg) / (28-day daily avg)
     // Real names for the coach; the table only has masked ones
     const real = realNames.get(Number(a.id));
@@ -232,8 +235,8 @@ export async function getTeamOverview(): Promise<TeamOverview> {
       gender: a.gender ?? '',
       jerseyNumber: a.jersey_number ?? null,
       lastLoadAu: rows.length ? Math.round(rows[0].player_load_au || 0) : null,
-      acuteLoad: Math.round(acute),
-      chronicLoad: Math.round(chronic),
+      acuteLoad: Math.round(acute * 10) / 10,
+      chronicLoad: Math.round(chronic * 10) / 10,
       acwr,
       readiness: classifyAcwr(acwr, rows.length > 0),
       sessionsLast7: acuteRows.length,

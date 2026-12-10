@@ -246,9 +246,9 @@ export default function CoachHomeScreen() {
         sections: [
           { title: 'Compared with last week', rows: [{ label: 'Change', value: stat.sub.replace(' vs last wk', ''), color: stat.color }] },
           {
-            title: 'Load this week (AU)',
+            title: 'Acute load (AU/day, last 7 days)',
             rows: byLoad.map((a) =>
-              athleteRow(a, `${a.acuteLoad}`, `Last session ${a.lastLoadAu ?? '—'} AU · weekly avg ${a.chronicLoad} AU`)
+              athleteRow(a, a.acuteLoad.toFixed(1), `Last session ${a.lastLoadAu ?? '—'} AU · chronic ${a.chronicLoad.toFixed(1)} AU/day`)
             ),
             empty: 'No athletes yet.',
           },
@@ -296,7 +296,7 @@ export default function CoachHomeScreen() {
         {
           title: 'Athletes',
           rows: (overview?.flagged ?? []).map((a) =>
-            athleteRow(a, a.acwr != null ? a.acwr.toFixed(2) : '—', `${a.acuteLoad} AU this week · avg ${a.chronicLoad} AU/wk`)
+            athleteRow(a, a.acwr != null ? a.acwr.toFixed(2) : '—', `Acute ${a.acuteLoad.toFixed(1)} AU/day · chronic ${a.chronicLoad.toFixed(1)} AU/day`)
           ),
           empty: 'All clear.',
         },

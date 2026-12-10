@@ -24,7 +24,7 @@ import ArchiveAthleteDialog, { confirmRestoreAthlete } from '@/components/coach/
 
 import { READINESS_COLORS, READINESS_TONE } from '@/components/coach/readiness';
 import { Banner, EmptyState, Initials, ListGroup, ListRow, M3Card, ScreenHeader, SectionHeader, StatTile, StatusChip, TileGrid } from '@/components/ui/m3';
-import { computeWorkload, getAcwrZone } from '@/lib/workload';
+import { computeWorkload, getAcwrZone, manilaDaysAgo } from '@/lib/workload';
 import FatigueCard from '@/components/FatigueCard';
 import OrientationBar from '@/components/OrientationBar';
 import { computeFatigue, hrRecoveryOf } from '@/lib/fatigue';
@@ -257,8 +257,8 @@ export default function AthleteDetailView({ id, name, jersey, photo, mode, onClo
   const wl = computeWorkload(sessions.map((s) => ({ completedAt: s.completedAt, load: s.playerLoadAu })));
   const readiness = classifyAcwr(wl.acwr, sessions.length > 0);
   const zone = getAcwrZone(wl.acwr);
-  const weekAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
-  const sessions7 = sessions.filter((s) => new Date(s.completedAt).getTime() >= weekAgo).length;
+  // Same calendar window (Asia/Manila) as acute load
+  const sessions7 = sessions.filter((s) => manilaDaysAgo(new Date(s.completedAt).getTime()) < 7).length;
   const avg = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
   const withHr = sessions.filter((s) => s.avgHeartRate > 0);
   const withRpe = sessions.filter((s) => s.sessionRpe != null);
@@ -426,7 +426,7 @@ export default function AthleteDetailView({ id, name, jersey, photo, mode, onClo
               sub={fatigue.label}
               subTone={fatigue.level === 'high' ? 'bad' : fatigue.level === 'moderate' ? 'warn' : fatigue.level === 'low' ? 'good' : 'neutral'}
             />
-            <StatTile icon="lightning-bolt-outline" label="Load, last 7 days" value={Math.round(wl.acuteTotal)} unit="AU" sub={`Usual week ${Math.round(wl.chronicTotal / 4)} AU`} />
+            <StatTile icon="lightning-bolt-outline" label="Acute load (7 days)" value={wl.acuteLoad.toFixed(1)} unit="AU/day" sub={`Chronic (28 days) ${wl.chronicLoad.toFixed(1)} AU/day`} />
             <StatTile icon="calendar-check" label="Sessions, last 7 days" value={sessions7} sub={`${sessions.length} in total`} />
           </TileGrid>
 
