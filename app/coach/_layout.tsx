@@ -98,6 +98,7 @@ export default function CoachLayout() {
           href: null,
         }}
       />
+    <Tabs.Screen name="team-roster" options={{ href: null }} />
     <Tabs.Screen name="athlete-detail" options={{ href: null }} />
     <Tabs.Screen name="live-athlete" options={{ href: null, tabBarStyle: { display: 'none' } }} />
     <Tabs.Screen name="teams" options={{ href: null }} />

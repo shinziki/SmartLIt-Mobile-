@@ -11,7 +11,12 @@ import { createTeam, newTeamCode, renameTeam, useCoachTeams, type CoachTeam } fr
  * up (or after signing in) and are then on that team only; the coach sees one team at
  * a time everywhere else in the app.
  */
+import TeamBanner from '@/components/coach/TeamBanner';
 export default function CoachTeamsScreen() {
+  return <CoachTeamsView />;
+}
+
+export function CoachTeamsView({ picker = false }: { picker?: boolean }) {
   const theme = useTheme();
   const router = useRouter();
   const { teams, activeTeamId, loading, error, reload, setActiveTeamId } = useCoachTeams();
@@ -87,15 +92,16 @@ export default function CoachTeamsScreen() {
 
   const openTeam = async (team: CoachTeam) => {
     await setActiveTeamId(team.id);
-    router.push('/coach/athletes' as any);
+    router.push('/coach/team-roster' as any);
   };
 
   return (
     <SafeAreaView edges={['top']} style={[styles.safeArea, { backgroundColor: theme.colors.background }]}>
       <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.flex}>
         <ScreenHeader
-          title="Teams"
-          subtitle="Codes your athletes use to join"
+          title={picker ? "Athletes" : "Teams"}
+          subtitle={picker ? "Choose a team to view its athletes" : "Codes your athletes use to join"}
+          right={picker ? <Button onPress={() => router.push('/coach/teams')}>Team settings</Button> : undefined}
           onBack={router.canGoBack() ? () => router.back() : () => router.replace('/coach/home' as any)}
         />
         <ScrollView
@@ -129,9 +135,10 @@ export default function CoachTeamsScreen() {
             <M3Card
               key={team.id}
               variant={team.id === activeTeamId ? 'tonal' : 'filled'}
-              onPress={() => openTeam(team)}
+              onPress={picker ? () => openTeam(team) : undefined}
               accessibilityLabel={`Open ${team.name}`}
             >
+              <TeamBanner teamId={team.id} editable={!picker} />
               <View style={styles.teamTop}>
                 <View style={styles.flex}>
                   <Text variant="titleMedium" style={{ fontWeight: '600' }} numberOfLines={1}>
@@ -143,6 +150,8 @@ export default function CoachTeamsScreen() {
                   </Text>
                 </View>
               </View>
+              {picker ? <Text>View athletes</Text> : <>
+                <Button onPress={() => openTeam(team)}>View athletes</Button>
               <Text variant="labelMedium" style={[styles.codeLabel, { color: theme.colors.onSurfaceVariant }]}>
                 Team code
               </Text>
@@ -167,7 +176,7 @@ export default function CoachTeamsScreen() {
                 >
                   Rename
                 </Button>
-              </View>
+              </View></>}
             </M3Card>
           ))}
 
@@ -175,7 +184,7 @@ export default function CoachTeamsScreen() {
             <EmptyState icon="cloud-alert-outline" title="Couldn't load your teams" body="Pull down to try again." />
           ) : null}
 
-          <M3Card variant="outlined">
+          {!picker && <M3Card variant="outlined">
             <Text variant="titleSmall" style={styles.newTitle}>
               New team
             </Text>
@@ -200,7 +209,7 @@ export default function CoachTeamsScreen() {
             >
               Create team
             </Button>
-          </M3Card>
+          </M3Card>}
         </ScrollView>
       </KeyboardAvoidingView>
 

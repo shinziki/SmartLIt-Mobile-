@@ -1,7 +1,7 @@
 {
   "expo": {
     "name": "SmartLit",
-    "slug": "mobile",
+    "slug": "Mobile",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
@@ -86,7 +86,7 @@
     "extra": {
       "router": {},
       "eas": {
-        "projectId": "d4bebc0d-a2b6-4cf3-b33b-3872fe7f4c58"
+        "projectId": "0bd006e2-a078-4f2f-b39b-42960bc54130"
       }
     }
   }

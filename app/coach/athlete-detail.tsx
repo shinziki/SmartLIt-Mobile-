@@ -12,10 +12,10 @@ import AthleteDetailView from '@/components/coach/AthleteDetailView';
 export default function AthleteDetailScreen() {
   const theme = useTheme();
   const router = useRouter();
-  const { id, name, jersey } = useLocalSearchParams<{ id: string; name?: string; jersey?: string }>();
+  const { id, name, jersey, teamId, photo } = useLocalSearchParams<{ id: string; name?: string; jersey?: string; teamId?: string; photo?: string }>();
   return (
     <SafeAreaView edges={['top']} style={[styles.safeArea, { backgroundColor: theme.colors.background }]}>
-      <AthleteDetailView id={id} name={name} jersey={jersey} mode="screen" onClose={() => router.back()} />
+      <AthleteDetailView id={id} name={name} jersey={jersey} teamId={Number(teamId) || undefined} photo={photo} mode="screen" onClose={() => router.back()} />
     </SafeAreaView>
   );
 }

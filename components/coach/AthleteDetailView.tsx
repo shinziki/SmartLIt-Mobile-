@@ -44,6 +44,8 @@ import {
   getInjuries,
 } from '@/lib/athleteProfile';
 
+import TeamBanner from '@/components/coach/TeamBanner';
+
 /** All valid basketball numbers in the order a coach would scan them. */
 const ALL_JERSEY_NUMBERS = ['0', '00', ...Array.from({ length: 99 }, (_, i) => String(i + 1))];
 
@@ -73,6 +75,7 @@ function Stat({ label, value }: { label: string; value: string }) {
 }
 
 export interface AthleteDetailViewProps {
+  teamId?: number;
   id: string;
   name?: string;
   jersey?: string;
@@ -89,7 +92,7 @@ export interface AthleteDetailViewProps {
  * metrics, and their profile. Shown in the centred pop-up (AthleteDetailModal) and, for old
  * links, as the athlete-detail screen.
  */
-export default function AthleteDetailView({ id, name, jersey, photo, mode, onClose }: AthleteDetailViewProps) {
+export default function AthleteDetailView({ id, name, jersey, photo, teamId, mode, onClose }: AthleteDetailViewProps) {
   const theme = useTheme();
   const athleteId = Number(id);
 
@@ -398,6 +401,12 @@ export default function AthleteDetailView({ id, name, jersey, photo, mode, onClo
             />
           }
         >
+          {mode === 'screen' && teamId && <View>
+            <TeamBanner teamId={teamId} />
+            <View style={{ alignSelf: 'flex-start', marginLeft: 16, marginTop: -24 }}>
+              {photo ? <Image source={{ uri: photo }} style={styles.modalPhoto} contentFit="cover" /> : <Initials name={name || 'Athlete'} size={48} />}
+            </View>
+          </View>}
           {archive && (
             <Banner
               icon="archive-outline"
