@@ -5,7 +5,7 @@
 
 CREATE TABLE IF NOT EXISTS public.tbl_session_metrics (
     id BIGSERIAL PRIMARY KEY,
-    session_id BIGINT REFERENCES public.tbl_sessions(id) ON DELETE SET NULL,
+    session_id BIGINT REFERENCES public.tbl_sessions(id) ON DELETE CASCADE,
     athlete_id BIGINT REFERENCES public.tbl_athletes(id) ON DELETE CASCADE,
     session_title TEXT,
     player_load_au DOUBLE PRECISION NOT NULL DEFAULT 0,

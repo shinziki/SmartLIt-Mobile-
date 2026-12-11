@@ -670,7 +670,7 @@ export default function CoachSessionsScreen() {
   const handleDeleteSession = (sessionId: string | number, sessionTitle: string) => {
     Alert.alert(
       'Delete session?',
-      `"${sessionTitle}" and its athlete check-ins will be removed.`,
+      `"${sessionTitle}" and its check-ins, live progress, and recorded results will be permanently deleted.`,
       [
         { text: 'Cancel', style: 'cancel' },
         {

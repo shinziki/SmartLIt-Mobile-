@@ -91,8 +91,15 @@ export default function CoachReportsScreen() {
     if (!built) return;
     setBusy(what);
     try {
-      if (what === 'print') await printReport(built.report);
-      else await exportReport(built.report, what);
+      const fresh = await loadReportData();
+      setData(fresh);
+      if (type === 'athlete' && !fresh.athletes.some((a) => a.id === selectedAthlete?.id)) {
+        throw new Error('This athlete is no longer on the active roster.');
+      }
+      const { report } = buildReport(type, fresh, { from, to, athleteId: selectedAthlete?.id, coachName });
+      if (!report.rows.length) throw new Error('No report data remains for this selection.');
+      if (what === 'print') await printReport(report);
+      else await exportReport(report, what);
     } catch (e: any) {
       // Closing the print dialog without printing isn't an error
       if (what !== 'print' || !/cancel/i.test(e?.message ?? '')) {

@@ -1,3 +1,4 @@
+import { computeWorkload } from './workload';
 import { getTeamOverview, getJerseyNumbersByAthlete } from './coachService';
 import { getActiveTeamId } from './coachTeams';
 import type { ExportReport } from './exportReport';
@@ -129,21 +130,29 @@ export async function loadReportData(): Promise<ReportData> {
   ]);
   if (metRes.error) throw metRes.error;
 
+  if (sesRes.error) throw sesRes.error;
+  const sessionIds = new Set((sesRes.data ?? []).map((s) => String(s.id)));
+  const linked = (metRes.data ?? []).filter((m) => m.session_id != null && sessionIds.has(String(m.session_id)));
   const athletes: ReportAthlete[] = overview.athletes
-    .map((a) => ({
-      id: Number(a.id),
-      name: a.fullName,
-      short: a.firstName ? `${a.firstName[0]}. ${a.lastName}`.trim() : a.fullName,
-      initials: a.initials,
-      username: a.username,
-      jersey: jerseys.get(Number(a.id)) ?? a.jerseyNumber ?? null,
-      acwr: a.acwr,
-      readiness: readinessLabel(a.acwr, a.readiness !== 'nodata'),
-    }))
+    .map((a) => {
+      const entries = linked.filter((m) => Number(m.athlete_id) === Number(a.id))
+        .map((m) => ({ completedAt: m.completed_at || m.created_at, load: Number(m.player_load_au) || 0 }));
+      const { acwr } = computeWorkload(entries);
+      return {
+        id: Number(a.id),
+        name: a.fullName,
+        short: a.firstName ? `${a.firstName[0]}. ${a.lastName}`.trim() : a.fullName,
+        initials: a.initials,
+        username: a.username,
+        jersey: jerseys.get(Number(a.id)) ?? a.jerseyNumber ?? null,
+        acwr,
+        readiness: readinessLabel(acwr, entries.length > 0),
+      };
+    })
     .sort((x, y) => x.name.localeCompare(y.name));
 
   const ids = new Set(athletes.map((a) => a.id));
-  const metrics: ReportMetric[] = (metRes.data ?? [])
+  const metrics: ReportMetric[] = linked
     .filter((m: any) => ids.has(Number(m.athlete_id)))
     .map((m: any) => ({
       athleteId: Number(m.athlete_id),
@@ -160,7 +169,7 @@ export async function loadReportData(): Promise<ReportData> {
     }));
 
   const now = Date.now();
-  const sessions: ReportSession[] = (sesRes.error ? [] : sesRes.data ?? [])
+  const sessions: ReportSession[] = (sesRes.data ?? [])
     .map((s: any) => {
       const recs = metrics.filter((m) => m.sessionId != null && m.sessionId === Number(s.id));
       const base = {

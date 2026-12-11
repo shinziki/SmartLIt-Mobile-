@@ -1108,7 +1108,7 @@ export function getUpcomingSessions(options: { force?: boolean } = {}): Promise<
     if (sessionsInFlight) return sessionsInFlight.then((data) => [...data]);
   }
 
-  const request = fetchSessions().then((data) => {
+  const request: Promise<DbSession[]> = fetchSessions(() => sessionsInFlight === request).then((data) => {
     // Skip caching if a write invalidated the cache while this was in flight
     if (sessionsInFlight === request) sessionsCache = { at: Date.now(), data };
     return data;
@@ -1120,7 +1120,7 @@ export function getUpcomingSessions(options: { force?: boolean } = {}): Promise<
   return request.then((data) => [...data]);
 }
 
-async function fetchSessions(): Promise<DbSession[]> {
+async function fetchSessions(isCurrent: () => boolean): Promise<DbSession[]> {
   // Coaches see one team at a time (athletes never set one: the database already limits
   // them to their own team). Older sessions from before teams have none and show for
   // every team of the coach who made them.
@@ -1132,6 +1132,11 @@ async function fetchSessions(): Promise<DbSession[]> {
       query.order('date', { ascending: false }) as PromiseLike<any>
     );
 
+    if (!error && sessionRows?.length === 0) {
+      const localOnly = (await getLocalSessions()).filter((s) => /^local[-_]/.test(String(s.id)));
+      if (isCurrent()) await saveLocalSessions(localOnly);
+      return localOnly.filter((s) => teamId == null || s.teamId == null || Number(s.teamId) === teamId);
+    }
     if (!error && sessionRows && sessionRows.length > 0) {
       // Fetch all attendees
       const sessionIds = sessionRows.map((s: any) => s.id);
@@ -1194,7 +1199,7 @@ async function fetchSessions(): Promise<DbSession[]> {
       }));
 
       // Cache locally
-      await saveLocalSessions(parsedSessions);
+      if (isCurrent()) await saveLocalSessions(parsedSessions);
       return parsedSessions;
     }
   } catch (err) {
@@ -1401,33 +1406,18 @@ export async function acceptSession(
 export async function deleteSession(
   sessionId: string | number
 ): Promise<{ success: boolean; error?: string }> {
-  invalidateSessionsCache();
   try {
-    // 1. Delete from Supabase if connected
-    if (typeof sessionId === 'number' || (typeof sessionId === 'string' && !sessionId.startsWith('local_'))) {
-      await supabase
-        .from('tbl_session_attendees')
-        .delete()
-        .eq('session_id', sessionId);
-
-      const { error } = await supabase
-        .from('tbl_sessions')
-        .delete()
-        .eq('id', sessionId);
-
-      if (error) {
-        console.warn('[sessionService] Supabase deleteSession error:', error);
-      }
+    if (!/^local[-_]/.test(String(sessionId))) {
+      const { error } = await supabase.rpc('sa_delete_session', { p_session_id: sessionId });
+      if (error) return { success: false, error: error.message };
     }
-  } catch (err: any) {
-    console.warn('[sessionService] Error deleting session from Supabase:', err);
-  }
-
-  // 2. Remove from local storage cache
-  try {
-    const local = await getLocalSessions();
-    const updated = local.filter((s) => String(s.id) !== String(sessionId));
-    await saveLocalSessions(updated);
+    invalidateSessionsCache();
+    const cached = await AsyncStorage.getItem(STORAGE_KEY);
+    if (cached) {
+      const sessions: DbSession[] = JSON.parse(cached);
+      const remaining = sessions.filter((s) => String(s.id) !== String(sessionId));
+      await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(remaining));
+    }
     return { success: true };
   } catch (err: any) {
     return { success: false, error: err.message || 'Failed to remove session from local storage' };

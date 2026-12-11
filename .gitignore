@@ -46,4 +46,5 @@ Add-Content .gitignore "`n# Google Cloud service account credentials"
 Add-Content .gitignore "smartlite-e4a65-firebase-adminsdk-fbsvc-932dd0400d.json"
 
 *.sql
+!supabase_delete_session.sql
 smartlite-e4a65-firebase-adminsdk-fbsvc-932dd0400d.json
