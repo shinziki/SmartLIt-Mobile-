@@ -10,7 +10,7 @@ import { WORKOUT_SUGGESTIONS } from '@/constants/workouts';
 import { searchWorkouts } from '@/lib/drillSearch';
 import { drillCountUnit, drillHasSetsReps, drillSetsByHand, drillTargetTotal, drillWorkoutNames, restAfterDrill } from '@/lib/drillTargets';
 import React, { useState } from 'react';
-import { Pressable, StyleSheet, View } from 'react-native';
+import { Modal, ScrollView, Pressable, StyleSheet, View } from 'react-native';
 import {
   Button,
   Chip,
@@ -22,6 +22,7 @@ import {
   TextInput,
   useTheme,
 } from 'react-native-paper';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import DrillTypeCarousel from './DrillTypeCarousel';
 import WorkoutCarousel from './WorkoutCarousel';
 
@@ -203,7 +204,36 @@ function DrillSearch({
   );
 }
 
-export default function DrillsEditor({ drills, onChangeDrills }: DrillsEditorProps) {
+function newDrill(previous?: DrillItem): DrillItem {
+  return {
+    id: Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+    category: 'Warm-up', name: '', durationMinutes: 15,
+    restAfterSeconds: previous?.restAfterSeconds,
+  };
+}
+
+export default function DrillPlanModule({ drills, onChangeDrills }: DrillsEditorProps) {
+  const [draft, setDraft] = useState<DrillItem[] | null>(null);
+  const theme = useTheme();
+  return <View>
+    {drills.map((d, i) => <Text key={d.id}>{i + 1}. {d.workouts?.join(', ') || d.category} · {d.durationMinutes} min</Text>)}
+    <Button mode="outlined" onPress={() => setDraft(drills.length ? [...drills] : [newDrill()])}>{drills.length ? 'Edit drills' : 'Choose drills'}</Button>
+    {draft && <Modal animationType="slide" onRequestClose={() => setDraft(null)}>
+      <SafeAreaView style={{flex: 1, backgroundColor: theme.colors.background}}>
+        <Text variant="titleLarge" style={{padding: 16}}>Choose drills</Text>
+        <ScrollView contentContainerStyle={{padding: 16}} keyboardShouldPersistTaps="handled">
+          <DrillsEditor drills={draft} onChangeDrills={setDraft} />
+        </ScrollView>
+        <View style={{flexDirection: 'row', justifyContent: 'space-between', padding: 12}}>
+          <Button onPress={() => setDraft(null)}>Cancel</Button>
+          <Button mode="contained" onPress={() => { onChangeDrills(draft); setDraft(null); }}>Apply</Button>
+        </View>
+      </SafeAreaView>
+    </Modal>}
+  </View>
+}
+
+function DrillsEditor({ drills, onChangeDrills }: DrillsEditorProps) {
   const theme = useTheme();
   const [collapseIds, setCollapsedIds] = useState<string[]>([]);
   /** Search text in each drill's workout list, by drill id */
@@ -227,23 +257,10 @@ export default function DrillsEditor({ drills, onChangeDrills }: DrillsEditorPro
 
   const totalMinutes = drills.reduce((sum, d) => sum + (Number(d.durationMinutes) || 0), 0);
 
-  const handleAddDrill = (
-    name = '',
-    durationMinutes = 15,
-    category: DrillCategory = 'Warm-up'
-  ) => {
-    const last = drills[drills.length - 1];
-    const newDrill: DrillItem = {
-      id: `${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
-      name,
-      durationMinutes,
-      category,
-      // Same rest as the coach chose for the drill before it
-      ...(last?.restAfterSeconds != null ? { restAfterSeconds: last.restAfterSeconds } : {}),
-    };
-    onChangeDrills([...drills, newDrill]);
-    // Only the new drill open: the ones before fold into their summary (Edit opens them)
-    setOpenIds([newDrill.id]);
+  const handleAddDrill = () => {
+    const drill = newDrill(drills[drills.length - 1]);
+    onChangeDrills([...drills, drill]);
+    setOpenIds([drill.id]);
   };
 
   const handleUpdateDrill = (id: string, updates: Partial<DrillItem>) => {
@@ -472,6 +489,12 @@ export default function DrillsEditor({ drills, onChangeDrills }: DrillsEditorPro
                 accessibilityLabel={`Remove drill ${index + 1}`}
               />
             </View>
+            <RestPicker
+                label="Rest before the next drill"
+                value={restAfterDrill(drill)}
+                onChange={(v) => handleUpdateDrill(drill.id, { restAfterSeconds: v })}
+              />
+
             {/* Workout picked: one line with Change instead of the search, types and list */}
             {!choosing && (
               <View style={[styles.pickedRow, { borderColor: catConfig.color + '55', backgroundColor: catConfig.bgColor + '55' }]}>
@@ -691,14 +714,6 @@ export default function DrillsEditor({ drills, onChangeDrills }: DrillsEditorPro
               />
             )}
 
-            {/* Rest before the next drill (not after the last one) */}
-            {index < drills.length - 1 && (
-              <RestPicker
-                label="Rest after this drill"
-                value={restAfterDrill(drill)}
-                onChange={(v) => handleUpdateDrill(drill.id, { restAfterSeconds: v })}
-              />
-            )}
           </Surface>
         );
       })}
@@ -735,7 +750,7 @@ export default function DrillsEditor({ drills, onChangeDrills }: DrillsEditorPro
       <Button
         mode="contained-tonal"
         icon="plus"
-        onPress={() => handleAddDrill('', 15, 'Warm-up')}
+        onPress={handleAddDrill}
         style={styles.addCustomButton}
         contentStyle={{ paddingVertical: 6 }}
         labelStyle={{ fontWeight: '700' }}
