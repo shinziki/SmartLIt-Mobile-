@@ -1,11 +1,12 @@
 import * as Location from 'expo-location';
 import * as Speech from 'expo-speech';
-import { useIsFocused } from '@react-navigation/native';
+import { useFocusEffect, useIsFocused } from '@react-navigation/native';
 import { useRouter } from 'expo-router';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
   Animated,
+  BackHandler,
   Easing,
   Platform,
   Pressable,
@@ -195,6 +196,37 @@ export default function LiveTrackingScreen() {
 
   // Guard against late/polled packets after session finish
   const sessionEndedRef = useRef(false);
+  const confirmMinimize = useCallback(() => {
+    const current = trackingService.getState();
+    if (!current.isActive || sessionEndedRef.current) return;
+    Alert.alert(
+      'Minimize this session?',
+      'Your progress will stay here. Tap Continue session in Check in to return.',
+      [
+        { text: 'Stay here', style: 'cancel' },
+        {
+          text: 'Minimize',
+          onPress: () => {
+            const latest = trackingService.getState();
+            if (latest.isActive && latest.startedAt === current.startedAt && !sessionEndedRef.current) {
+              router.navigate('/athlete/check-in');
+            }
+          },
+        },
+      ],
+      { cancelable: true }
+    );
+  }, [router]);
+
+  useFocusEffect(useCallback(() => {
+    const back = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (summaryData) return false;
+      // Also keep the rating and save steps open until the result is ready.
+      confirmMinimize();
+      return true;
+    });
+    return () => back.remove();
+  }, [confirmMinimize, summaryData]));
   const hasLivePacketRef = useRef(false);
   // The session ended on the phone but the watch is still running it (its END was lost,
   // e.g. while it sat on its "watch was taken off" lock screen): keep re-sending END
@@ -1035,7 +1067,7 @@ export default function LiveTrackingScreen() {
         <IconButton
           icon="chevron-down"
           size={24}
-          onPress={() => router.back()}
+          onPress={confirmMinimize}
           accessibilityLabel="Minimize tracking"
         />
 

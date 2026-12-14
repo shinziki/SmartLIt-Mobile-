@@ -48,6 +48,7 @@ import { scheduleSessionReminders } from '@/lib/sessionReminders';
 import { getPreciseLocation } from '@/lib/preciseLocation';
 import { handSessionToWatch } from '@/lib/watchHandOver';
 import { useNow } from '@/lib/useNow';
+import { trackingService } from '@/lib/trackingService';
 import { prefetchProfileFace } from '@/lib/faceMatch';
 import { authenticateOwner, rememberVerifiedForSession, wasVerifiedForSession } from '@/lib/wearerVerification';
 
@@ -308,6 +309,14 @@ const radarStyles = StyleSheet.create({
 export default function CheckInScreen() {
   const theme = useTheme();
   const router = useRouter();
+  // The scheduled session can leave the check-in window while the watch is recording.
+  const [activeTitle, setActiveTitle] = useState<string | null>(() => {
+    const run = trackingService.getState();
+    return run.isActive ? run.sessionTitle || 'Training session' : null;
+  });
+  useEffect(() => trackingService.subscribe((run) => {
+    setActiveTitle(run.isActive ? run.sessionTitle || 'Training session' : null);
+  }), []);
 
   const [athleteRecord, setAthleteRecord] = useState<AthleteRecord | null>(null);
   // Teammates' jersey numbers, for the accepted-athletes list
@@ -416,6 +425,7 @@ export default function CheckInScreen() {
   const radius = upcomingSession?.geofenceRadius || 100;
   const sessionKey = upcomingSession ? String(upcomingSession.id) : null;
   const needsGeofence =
+    !activeTitle &&
     !!upcomingSession &&
     upcomingSession.locationType === 'venue' &&
     venueLat != null &&
@@ -790,6 +800,29 @@ export default function CheckInScreen() {
       ]
     );
   };
+
+  if (activeTitle) {
+    return (
+      <SafeAreaView edges={['top']} style={[styles.safeArea, { backgroundColor: theme.colors.background }]}>
+        <ScreenHeader title="Check in" />
+        <View style={ui.content}>
+          <M3Card>
+            <Text variant="labelLarge" style={{ color: theme.colors.primary }}>Session in progress</Text>
+            <Text variant="titleLarge" style={{ marginVertical: 12 }}>{activeTitle}</Text>
+            <Button
+              mode="contained"
+              icon="play"
+              onPress={() => {
+                if (trackingService.getState().isActive) router.navigate('/athlete/live-tracking');
+              }}
+            >
+              Continue session
+            </Button>
+          </M3Card>
+        </View>
+      </SafeAreaView>
+    );
+  }
 
   if (loading) {
     return (
