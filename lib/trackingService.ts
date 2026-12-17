@@ -4,6 +4,7 @@ import {
   DbSession,
   SessionDrill,
   markSessionFinished,
+  getCurrentAthleteRecord,
   recordSessionProgress,
   type SessionProgress,
   saveCompletedSessionMetrics,
@@ -72,6 +73,7 @@ export interface CompletedDrillMetrics {
 }
 
 export interface LiveTrackingState {
+  watchFinishedAt?: number;
   isActive: boolean;
   isPaused: boolean;
   sessionId: string | number;
@@ -142,6 +144,7 @@ export interface LiveTrackingState {
   watchHrAnomalies: number;
   /** Jump-like movements the watch didn't count this session (heart rate didn't back them up) */
   watchJumpsRejected: number;
+  watchRepsRejected: number;
   /** Times the watch was taken off (locked) this session */
   watchRemovals: number;
   /** The current lock was already counted in watchRemovals (survives an app restart) */
@@ -226,6 +229,7 @@ export interface OrientationSecs {
 
 const STORAGE_ACTIVE_TRACKING = '@smartathlete_active_tracking_v1';
 const STORAGE_COMPLETED_SESSIONS = '@smartathlete_completed_sessions_v1';
+const STORAGE_LAST_HANDOVER = '@smartathlete_last_handover_v1';
 const STORAGE_ARMED_RUN = '@smartathlete_armed_run_v1';
 
 /**
@@ -333,6 +337,7 @@ const DEFAULT_STATE: LiveTrackingState = {
   watchBlips: 0,
   watchHrAnomalies: 0,
   watchJumpsRejected: 0,
+  watchRepsRejected: 0,
   watchRemovals: 0,
   watchLockCounted: false,
   supervision: null,
@@ -470,7 +475,11 @@ class TrackingService {
   public async armForWatch(run: ArmedRun): Promise<void> {
     this.armed = { ...run, armedAt: run.armedAt ?? Date.now() };
     this.handOverDropped = false;
-    await AsyncStorage.setItem(STORAGE_ARMED_RUN, JSON.stringify(this.armed)).catch(() => undefined);
+    // Keep the session mapping for delayed records even after its start permission expires.
+    await AsyncStorage.multiSet([
+      [STORAGE_ARMED_RUN, JSON.stringify(this.armed)],
+      [STORAGE_LAST_HANDOVER, JSON.stringify(this.armed)],
+    ]);
     this.armedListeners.forEach((l) => l());
   }
 
@@ -609,8 +618,10 @@ class TrackingService {
       } else {
         await AsyncStorage.removeItem(STORAGE_ACTIVE_TRACKING);
       }
+      return true;
     } catch (err) {
       console.warn('[trackingService] Error persisting active state:', err);
+      return false;
     }
   }
 
@@ -859,9 +870,12 @@ class TrackingService {
    * completed drill, or kept until the phone closes that drill. Re-sent copies are
    * harmless: merging is by drill index.
    */
-  public applyWatchDrillRecord(rec: WatchDrillRecord): boolean {
+  private applyWatchDrillRecord(rec: WatchDrillRecord): boolean {
     if (!this.state.isActive) return false;
-    if (this.state.watchSessionId && rec.sid !== this.state.watchSessionId) return false;
+    if (rec.sid !== this.state.watchSessionId) return false;
+    this.state.watchRepsRejected = Math.max(this.state.watchRepsRejected, rec.repsRejected ?? 0);
+    this.state.watchJumpsRejected = Math.max(this.state.watchJumpsRejected, rec.jumpsRejected ?? 0);
+    if (this.state.pendingWatchRecords.some((r) => r.index === rec.index && r.done === rec.done)) return true;
 
     const idx = this.state.completedDrills.findIndex((d) => d.drillIndex === rec.index);
     if (idx >= 0) {
@@ -892,6 +906,9 @@ class TrackingService {
         ).catch(() => undefined);
       }
       this.state.watchFinished = true;
+      if (rec.finishedAt && rec.finishedAt <= Date.now() + 60000) this.state.watchFinishedAt = rec.finishedAt;
+      this.state.isPaused = true;
+      this.state.isResting = false;
       if (!this.state.endReason) this.state.endReason = 'completed';
     }
     // ...and take its final totals
@@ -909,7 +926,6 @@ class TrackingService {
     }
 
     this.state.lastUpdatedAt = new Date().toISOString();
-    this.persistActiveState();
     this.notify();
     return true;
   }
@@ -924,24 +940,40 @@ class TrackingService {
   public async applyLateWatchDrillRecord(rec: WatchDrillRecord): Promise<boolean> {
     await this.restored.catch(() => undefined);
     // A session started on the watch while the phone was away: start the phone's side now
-    await this.startFromWatch(rec.sid);
-    if (this.applyWatchDrillRecord(rec)) return true;
+    if (!this.state.isActive && !rec.done && this.peekArmedRun()?.sid === rec.sid) {
+      await this.startFromWatch(rec.sid);
+    }
+    if (this.applyWatchDrillRecord(rec)) return this.persistActiveState();
     try {
       const raw = await AsyncStorage.getItem(STORAGE_COMPLETED_SESSIONS);
       const list: CompletedSessionMetrics[] = raw ? JSON.parse(raw) : [];
       const i = list.findIndex((s) => s.watchSessionId && s.watchSessionId === rec.sid);
       if (i < 0) {
-        // No session on this phone to add it to (e.g. app data cleared): nothing to keep it for
-        console.warn('[trackingService] Watch drill for an unknown session dropped:', rec.sid, rec.index);
-        return true;
+        // A watch-only run can arrive after the scheduled end, when the handover
+        // has already expired. Only a matching final record can restore it for rating.
+        if (this.state.isActive || !rec.done || !rec.totals) return false;
+        const saved = await AsyncStorage.getItem(STORAGE_LAST_HANDOVER);
+        const run: ArmedRun | null = saved ? JSON.parse(saved) : this.peekArmedRun();
+        if (!run?.session || run.sid !== rec.sid || !run.athleteId) return false;
+        const athlete = await getCurrentAthleteRecord();
+        if (this.state.isActive || athlete?.id !== run.athleteId) return false;
+        this.beginFresh(run.session, run.athleteId, run.athleteName, run.watchName, run.sid);
+        if (!this.applyWatchDrillRecord(rec)) return false;
+        if (this.armed?.sid === run.sid) await this.clearArmedRun();
+        return this.persistActiveState();
       }
       const before = list[i];
       const updated = this.mergeLateRecord(before, rec);
-      if (updated === before) return true; // already in it
-      list[i] = updated;
-      await AsyncStorage.setItem(STORAGE_COMPLETED_SESSIONS, JSON.stringify(list));
-      // Upload again: the saved row is updated (sessionService matches it by completion time)
-      void saveCompletedSessionMetrics(updated, updated.athleteId).catch(() => undefined);
+      if (updated === before) return true; // already saved and queued
+      // Queue first. A failed write leaves the old history entry eligible for retry.
+      await saveCompletedSessionMetrics(updated, updated.athleteId);
+      const history: CompletedSessionMetrics[] = JSON.parse(
+        (await AsyncStorage.getItem(STORAGE_COMPLETED_SESSIONS)) || '[]'
+      );
+      const position = history.findIndex((entry) => entry.watchSessionId === rec.sid);
+      if (position < 0) return false;
+      history[position] = updated;
+      await AsyncStorage.setItem(STORAGE_COMPLETED_SESSIONS, JSON.stringify(history));
       if (/^\d+$/.test(String(updated.sessionId)) && updated.athleteId) {
         recordSessionProgress({
           sessionId: Number(updated.sessionId),
@@ -1306,6 +1338,7 @@ class TrackingService {
     blips?: number;
     hrAnomalies?: number;
     jumpsRejected?: number;
+    repsRejected?: number;
     accBursts?: number;
     burstSpeed?: number;
     pitch?: number;
@@ -1327,6 +1360,9 @@ class TrackingService {
     }
     if (typeof data.hrAnomalies === 'number' && data.hrAnomalies > this.state.watchHrAnomalies) {
       this.state.watchHrAnomalies = data.hrAnomalies;
+    }
+    if (typeof data.repsRejected === 'number') {
+      this.state.watchRepsRejected = Math.max(this.state.watchRepsRejected, data.repsRejected);
     }
     if (typeof data.jumpsRejected === 'number' && data.jumpsRejected > this.state.watchJumpsRejected) {
       this.state.watchJumpsRejected = data.jumpsRejected;
@@ -1569,7 +1605,7 @@ class TrackingService {
       sensorLoadAU: this.state.playerLoadAU,
       caloriesBurned: this.state.caloriesBurned,
       watchName: this.state.watchName,
-      completedAt: new Date().toISOString(),
+      completedAt: new Date(this.state.watchFinishedAt ?? Date.now()).toISOString(),
       drillBreakdown: [...this.state.completedDrills],
       sprints: this.state.sprints,
       accelerations: this.state.accelerations,

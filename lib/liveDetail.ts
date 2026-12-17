@@ -6,6 +6,8 @@ import type { LiveTrackingState } from './trackingService';
  * screen (components/LiveSessionView.tsx).
  */
 export interface LiveDetail {
+  repsRejected?: number;
+  jumpsRejected?: number;
   drillIndex: number;
   drillSeconds: number;
   /** The current drill so far */
@@ -36,6 +38,8 @@ export function liveDetailOf(st: LiveTrackingState, drillSeconds: number = st.cu
   const m = st.activeDrillMetrics;
   const current = !!m && m.drillIndex === st.currentDrillIndex;
   return {
+    repsRejected: st.watchRepsRejected,
+    jumpsRejected: st.watchJumpsRejected,
     drillIndex: st.currentDrillIndex,
     drillSeconds: Math.round(drillSeconds),
     drill: {

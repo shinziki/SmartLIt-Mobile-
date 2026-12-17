@@ -123,7 +123,8 @@ export default function CoachLiveAthleteScreen() {
         onWrist: progress.live?.onWrist ?? true,
         paused: !!progress.live?.paused,
         playerLoadAU: progress.playerLoadAU,
-        jumpsRejected: progress.jumpsRejected ?? 0,
+        jumpsRejected: progress.jumpsRejected ?? detail?.jumpsRejected ?? 0,
+        repsRejected: detail?.repsRejected,
       }
     : null;
 

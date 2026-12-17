@@ -314,7 +314,9 @@ export default function CheckInScreen() {
     const run = trackingService.getState();
     return run.isActive ? run.sessionTitle || 'Training session' : null;
   });
+  const [watchFinished, setWatchFinished] = useState(() => trackingService.getState().watchFinished);
   useEffect(() => trackingService.subscribe((run) => {
+    setWatchFinished(run.watchFinished);
     setActiveTitle(run.isActive ? run.sessionTitle || 'Training session' : null);
   }), []);
 
@@ -807,7 +809,9 @@ export default function CheckInScreen() {
         <ScreenHeader title="Check in" />
         <View style={ui.content}>
           <M3Card>
-            <Text variant="labelLarge" style={{ color: theme.colors.primary }}>Session in progress</Text>
+            <Text variant="labelLarge" style={{ color: theme.colors.primary }}>
+              {watchFinished ? 'Session finished' : 'Session in progress'}
+            </Text>
             <Text variant="titleLarge" style={{ marginVertical: 12 }}>{activeTitle}</Text>
             <Button
               mode="contained"
@@ -816,7 +820,7 @@ export default function CheckInScreen() {
                 if (trackingService.getState().isActive) router.navigate('/athlete/live-tracking');
               }}
             >
-              Continue session
+              {watchFinished ? 'Rate and save session' : 'Continue session'}
             </Button>
           </M3Card>
         </View>

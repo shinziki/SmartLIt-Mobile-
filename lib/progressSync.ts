@@ -25,7 +25,7 @@ const COUNT_UPDATE_MS = 1_000;
 /** What the coach's live view counts: a change here is sent within COUNT_UPDATE_MS. */
 function countsKey(s: LiveTrackingState): string {
   const m = s.activeDrillMetrics;
-  return `${m?.jumps}|${m?.reps}|${Math.floor((m?.steps ?? 0) / 10)}|${s.setsDone}|${s.setTaps}|${s.isMoving}`;
+  return `${s.watchRepsRejected}|${s.watchJumpsRejected}|${m?.jumps}|${m?.reps}|${Math.floor((m?.steps ?? 0) / 10)}|${s.setsDone}|${s.setTaps}|${s.isMoving}`;
 }
 
 function snapshotKey(s: LiveTrackingState): string {

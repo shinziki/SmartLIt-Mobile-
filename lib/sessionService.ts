@@ -1625,7 +1625,9 @@ export async function saveCompletedSessionMetrics(
   const resolvedId = athleteId ?? (await getCachedAthlete())?.id;
   const item: PendingMetrics = { summary, athleteId: resolvedId, queuedAt: new Date().toISOString() };
   const list = await readList<PendingMetrics>(PENDING_METRICS_KEY);
-  await writeList(PENDING_METRICS_KEY, [...list.filter((m) => metricsKey(m) !== metricsKey(item)), item]);
+  // A watch record may only be acknowledged once the upload queue is durable.
+  const next = [...list.filter((m) => metricsKey(m) !== metricsKey(item)), item];
+  await AsyncStorage.setItem(PENDING_METRICS_KEY, JSON.stringify(next));
   setSyncStatus({ pending: await getPendingSyncCount() });
   notifyLocalResults();
 

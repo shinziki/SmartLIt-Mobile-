@@ -403,7 +403,6 @@ export default function LiveTrackingScreen() {
       undefined,
       {
         // Drills the watch recorded on its own while out of range
-        onDrillRecord: (record) => trackingService.applyWatchDrillRecord(record),
         onWatchSyncStatus: (status) => {
           if (sessionEndedRef.current && status.active) resendEndIfWatchStillRunning(watchNodeId);
           setWatchPending(status.pending);

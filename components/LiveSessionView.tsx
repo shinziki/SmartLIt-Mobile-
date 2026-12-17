@@ -170,7 +170,7 @@ export default function LiveSessionView({
   const regimeConfig = getCategoryConfig(category);
   const regimeGuide = REGIME_GUIDES[category];
   const targetMetrics = getDrillTargetMetrics(currentDrill);
-  const tracksJumps = targetMetrics.includes('jumps');
+  const rejected = data.jumpsRejected + (data.repsRejected ?? 0);
   const allocatedMinutes = currentDrill?.durationMinutes;
   const drillProgress = Math.min(1, data.drillSeconds / ((allocatedMinutes || 10) * 60));
   const hrZone = getHeartRateZone(data.heartRate);
@@ -389,11 +389,9 @@ export default function LiveSessionView({
               {allocatedMinutes ? ` / ${allocatedMinutes} min` : ''}
             </Text>
           </Text>
-          {tracksJumps && data.jumpsRejected > 0 && (
-            <Text variant="labelSmall" style={{ color: '#B45309', fontWeight: '700' }}>
-              {data.jumpsRejected} not counted
-            </Text>
-          )}
+          <Text variant="labelSmall" style={{ color: '#B45309', fontWeight: '700' }}>
+            Watch rejected {rejected}
+          </Text>
         </View>
         {!!allocatedMinutes && (
           <ProgressBar progress={drillProgress} color={regimeConfig.color} style={styles.drillProgressBar} />

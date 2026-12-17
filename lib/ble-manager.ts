@@ -1314,6 +1314,7 @@ export interface WatchLiveTelemetry {
   hrAnomalies?: number;
   /** Jump-like movements the watch didn't count (the heart rate didn't rise: arm swinging?) */
   jumpsRejected?: number;
+  repsRejected?: number;
 }
 
 const optionalNumber = (v: unknown): number | undefined => {
@@ -1323,6 +1324,9 @@ const optionalNumber = (v: unknown): number | undefined => {
 
 /** A drill the watch recorded while the phone was out of range. */
 export interface WatchDrillRecord {
+  finishedAt?: number;
+  jumpsRejected?: number;
+  repsRejected?: number;
   sid: string;
   index: number;
   name: string;
@@ -1349,6 +1353,8 @@ function parseDrillRecord(p: any): WatchDrillRecord | null {
   return {
     sid: p.sid,
     index: p.i,
+    jumpsRejected: n(p.jrej),
+    repsRejected: n(p.rrej),
     name: typeof p.n === 'string' ? p.n : `Drill ${p.i + 1}`,
     startSecs: n(p.s),
     endSecs: n(p.e),
@@ -1361,6 +1367,7 @@ function parseDrillRecord(p: any): WatchDrillRecord | null {
     avgHeartRate: n(p.ha),
     maxHeartRate: n(p.hm),
     done: p.done === true,
+    finishedAt: n(p.finishedAt) || undefined,
     totals: p.tot
       ? { steps: n(p.tot.st), meters: n(p.tot.m), jumps: n(p.tot.j), reps: n(p.tot.r), load: n(p.tot.l), secs: n(p.tot.secs) }
       : undefined,
@@ -1368,6 +1375,9 @@ function parseDrillRecord(p: any): WatchDrillRecord | null {
 }
 
 const RECONNECT_DELAY_MS = 5000;
+// A restored run can exist before the live screen mounts. Keep the background
+// receiver listening until the live screen actually takes over the characteristic.
+let liveReceiverActive = false;
 
 /**
  * Subscribes to live sensor telemetry streaming from the Wear OS smartwatch.
@@ -1386,8 +1396,6 @@ export function startLiveTelemetrySubscription(
   onTelemetry: (data: WatchLiveTelemetry) => void,
   onStatusChange?: (status: string) => void,
   handlers?: {
-    /** Returns false when the record isn't for the running session (it's then added to a saved one) */
-    onDrillRecord?: (record: WatchDrillRecord) => boolean | void;
     onConnectionChange?: (connected: boolean) => void;
     /** Watch status: drills still stored on it, and whether it is running a session */
     onWatchSyncStatus?: (status: { pending: number; active: boolean }) => void;
@@ -1400,6 +1408,7 @@ export function startLiveTelemetrySubscription(
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let connecting = false;
   let device: Device | null = activeTelemetryDevice;
+  liveReceiverActive = true;
   // The session takes over the telemetry characteristic from the persistent link
   stopLinkMonitor();
 
@@ -1420,13 +1429,8 @@ export function startLiveTelemetrySubscription(
       // A drill the watch stored while out of range
       const record = parseDrillRecord(parsed);
       if (record) {
-        if (handlers?.onDrillRecord?.(record) === false) {
-          // Not this run's (e.g. from the session saved before this one): add it there
-          storeLateDrillRecord(record, (ack) => sendSessionControlCommand(ack, watchNodeId));
-          return;
-        }
-        // Delivered: the watch may delete its copy (it re-sends until this arrives)
-        sendSessionControlCommand(`DRILL_ACK:${record.sid}:${record.index}`, watchNodeId);
+        // Both live and replayed drills require a durable save before acknowledgement.
+        storeLateDrillRecord(record, (ack) => sendSessionControlCommand(ack, watchNodeId));
         return;
       }
 
@@ -1473,6 +1477,7 @@ export function startLiveTelemetrySubscription(
         blips: optionalNumber(parsed.blip),
         hrAnomalies: optionalNumber(parsed.hrj),
         jumpsRejected: optionalNumber(parsed.jrej),
+        repsRejected: optionalNumber(parsed.rrej),
         setsDone: typeof parsed.sd === 'number' && parsed.sd >= 0 ? parsed.sd : undefined,
         setTaps: typeof parsed.st === 'number' && parsed.st >= 0 ? parsed.st : undefined,
         hrSensorOn: typeof parsed.hro === 'boolean' ? parsed.hro : undefined,
@@ -1548,6 +1553,7 @@ export function startLiveTelemetrySubscription(
       });
 
       let lastNotificationTime = 0;
+      let lastResponse = Date.now();
 
       // 1. Subscribe to GATT notifications
       try {
@@ -1562,6 +1568,7 @@ export function startLiveTelemetrySubscription(
             }
             if (characteristic?.value) {
               lastNotificationTime = Date.now();
+              lastResponse = lastNotificationTime;
               const jsonStr = base64ToUtf8(characteristic.value);
               handleRawTelemetry(jsonStr);
             }
@@ -1584,6 +1591,17 @@ export function startLiveTelemetrySubscription(
 
       pollInterval = setInterval(async () => {
         if (isCancelled || !device) return;
+        // Polls can hang on a stale Android GATT connection without a disconnect event.
+        if (Date.now() - lastResponse > 15000) {
+          teardownLink();
+          handlers?.onConnectionChange?.(false);
+          const stale = device;
+          device = null;
+          if (activeTelemetryDevice === stale) activeTelemetryDevice = null;
+          void disconnectBleDevice(stale.id);
+          scheduleReconnect();
+          return;
+        }
         // If active notifications are arriving smoothly (< 2500ms), avoid redundant polling reads
         // to keep the BLE GATT channel dedicated to zero-latency push notifications
         if (Date.now() - lastNotificationTime < 2500) {
@@ -1594,7 +1612,8 @@ export function startLiveTelemetrySubscription(
             BLE_SERVICE_UUID,
             LIVE_TELEMETRY_CHAR_UUID
           );
-          if (char?.value) {
+          if (char?.value && !isCancelled && device === linked) {
+            lastResponse = Date.now();
             handleRawTelemetry(base64ToUtf8(char.value));
           }
         } catch {
@@ -1621,6 +1640,8 @@ export function startLiveTelemetrySubscription(
       reconnectTimer = null;
     }
     teardownLink();
+    liveReceiverActive = false;
+    scheduleLinkTick(0);
     // Only disconnect if session is no longer active
     if (!trackingService.getState().isActive && device) {
       disconnectBleDevice(device.id);
@@ -2207,7 +2228,7 @@ async function linkTick() {
       // Connected on paper only? After the watch app restarts the phone can stay on the old
       // connection, where nothing reaches the watch any more (hand-over and Start were lost,
       // pilot 2026-11-30). A read the watch must answer tells; no answer = connect afresh.
-      if (!trackingService.getState().isActive && !(await watchAnswers(current))) {
+      if (!liveReceiverActive && !(await watchAnswers(current))) {
         console.warn('[watch link] Connected but the watch does not answer: reconnecting');
         setLinkStatus('connecting');
         const fresh = await reconnectWatchFresh(linkNodeId ?? current.id);
@@ -2230,7 +2251,7 @@ async function linkTick() {
       return;
     }
     // During a session the telemetry subscription reconnects on its own
-    if (trackingService.getState().isActive) {
+    if (liveReceiverActive) {
       setLinkStatus('disconnected');
       scheduleLinkTick(LINK_RETRY_MIN_MS);
       return;
@@ -2298,17 +2319,24 @@ export function subscribeWatchUnlinkEvents(listener: (e: WatchUnlinkEvent) => vo
  * couple of seconds until then, so a record already being handled is skipped.
  */
 const lateRecordsInFlight = new Set<string>();
+// Late drills update the same history array. Serialize read/merge/write so a
+// second notification cannot overwrite an earlier drill during a slow save.
+let watchRecordWrites = Promise.resolve();
 function storeLateDrillRecord(record: WatchDrillRecord, ack: (cmd: string) => unknown) {
   const key = `${record.sid}:${record.index}`;
   if (lateRecordsInFlight.has(key)) return;
   lateRecordsInFlight.add(key);
-  trackingService
-    .applyLateWatchDrillRecord(record)
-    .then((keep) => {
-      if (keep) ack(`DRILL_ACK:${record.sid}:${record.index}`);
-    })
-    .catch(() => undefined)
-    .finally(() => lateRecordsInFlight.delete(key));
+  watchRecordWrites = watchRecordWrites.then(async () => {
+    try {
+      if (await trackingService.applyLateWatchDrillRecord(record)) {
+        await ack(`DRILL_ACK:${record.sid}:${record.index}`);
+      }
+    } catch (error) {
+      console.warn('[watchLink] Drill sync will retry:', error);
+    } finally {
+      lateRecordsInFlight.delete(key);
+    }
+  });
 }
 
 function stopLinkMonitor() {
@@ -2321,7 +2349,7 @@ function stopLinkMonitor() {
 /** Listen for watch messages while connected outside a session. */
 function monitorLinkMessages(device: Device) {
   // During a session the telemetry subscription owns this characteristic
-  if (trackingService.getState().isActive) {
+  if (liveReceiverActive) {
     stopLinkMonitor();
     return;
   }
@@ -2331,7 +2359,12 @@ function monitorLinkMessages(device: Device) {
       BLE_SERVICE_UUID,
       LIVE_TELEMETRY_CHAR_UUID,
       (error, characteristic) => {
-        if (error || !characteristic?.value) return;
+        if (error) {
+          stopLinkMonitor();
+          scheduleLinkTick(LINK_RETRY_MIN_MS);
+          return;
+        }
+        if (!characteristic?.value) return;
         try {
           const p = JSON.parse(base64ToUtf8(characteristic.value));
           // The watch runs a session the athlete started from the wrist (handed over from this
